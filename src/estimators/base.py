@@ -202,14 +202,16 @@ class ValueEstimator(pl.LightningModule):
         dataset.set_features(all_feat, all_next)
 
     # --- checkpoint hooks for non-hyperparam state ---
+    # Checkpoints are inference-only: value_net + feature extractor (both in
+    # state_dict), hyperparameters, and mean_reward. Training state (optimizer,
+    # target nets) is not saved, so training cannot be resumed from them.
     def on_save_checkpoint(self, ckpt):
         ckpt['mean_reward'] = self.mean_reward
         ckpt['feature_extractor_info'] = self.feature_extractor.get_save_info()
-        ckpt['feature_extractor_state_dict'] = self.feature_extractor.state_dict()
 
     def on_load_checkpoint(self, ckpt):
         self.mean_reward = ckpt.get('mean_reward', 0.0)
-        if 'feature_extractor_state_dict' in ckpt:
+        if 'feature_extractor_state_dict' in ckpt:  # older checkpoints
             self.feature_extractor.load_state_dict(ckpt['feature_extractor_state_dict'])
 
     # --- inference-side loader used by evaluate.py (keeps old API shape) ---

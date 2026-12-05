@@ -135,12 +135,14 @@ class TDLambdaEstimator(NeuralNetEstimator):
         self.cached_targets = targets.detach()
 
     def on_save_checkpoint(self, ckpt):
+        # The target net is only needed during training; inference uses value_net.
         super().on_save_checkpoint(ckpt)
-        ckpt['target_net_state_dict'] = self.target_net.state_dict()
+        ckpt['state_dict'] = {k: v for k, v in ckpt['state_dict'].items()
+                              if not k.startswith('target_net.')}
 
     def on_load_checkpoint(self, ckpt):
         super().on_load_checkpoint(ckpt)
-        if 'target_net_state_dict' in ckpt:
+        if 'target_net_state_dict' in ckpt:  # older checkpoints
             self.target_net.load_state_dict(ckpt['target_net_state_dict'])
 
     def get_config(self) -> Dict[str, Any]:

@@ -221,7 +221,16 @@ class PolicyRepresentationExtractor(FeatureExtractor):
 
 
 class RBFExtractor(FeatureExtractor):
-    """Extracts RBF kernel features using sklearn's RBFSampler."""
+    """Extracts RBF kernel features using sklearn's RBFSampler.
+
+    The random projection (rbf_sampler.random_weights_ / random_offset_) is not
+    saved in checkpoints: it is regenerated from `seed` when the estimator is
+    loaded. This relies on RBFSampler drawing the same numbers for the same seed,
+    so a scikit-learn (or numpy) version change between training and evaluation
+    could silently change the features. If that becomes a concern, register the
+    two arrays as buffers so they live in state_dict (about
+    n_components * (obs_dim + 1) floats, ~180 KB for 4096 components on Hopper).
+    """
 
     def __init__(self, obs_dim: int, n_components: int = 100, gamma: float = 1.0, seed: int = 42, normalize: str = 'post'):
         self.obs_dim = obs_dim
