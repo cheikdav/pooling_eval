@@ -343,6 +343,7 @@ class ResetStatesEvalConfig:
     n_states_max: int = 0
     n_rollouts: int = 50           # used for ground-truth Q stats
     n_rollouts_keep: int = 0       # save trajectories of first N rollouts per (s, a); 0 = none
+    rollouts_keep_lambda_max: float = 0.99  # store enough steps for exact GAE-λ up to this λ (λ=1 uses the stored return)
 
 
 @dataclass

@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from scipy.signal import lfilter
 
 from src.config import BaseEstimatorConfig, ExperimentConfig
 from src.estimators import ESTIMATOR_REGISTRY
@@ -45,23 +46,35 @@ def gae_advantage(rewards: np.ndarray, values: np.ndarray, gamma: float,
     A_t = δ_t + γλ · A_{t+1}, where δ_t = r_t + γ·V(s_{t+1}) − V(s_t).
     Truncates with last_value (0 = treat as terminal).
     """
-    T = len(rewards)
-    advs = np.zeros(T, dtype=np.float64)
-    last = 0.0
-    for t in range(T - 1, -1, -1):
-        next_v = values[t + 1] if t + 1 < T else last_value
-        delta = float(rewards[t]) + gamma * next_v - values[t]
-        advs[t] = delta + gamma * lam * last
-        last = advs[t]
-    return advs
+    values = np.asarray(values, dtype=np.float64)
+    next_values = np.append(values[1:], last_value)
+    deltas = np.asarray(rewards, dtype=np.float64) + gamma * next_values - values
+    return discounted_cumsum(deltas, gamma * lam)
 
 
 def mc_returns(rewards: np.ndarray, gamma: float) -> np.ndarray:
     """G_t = Σ γ^k r_{t+k} for one trajectory."""
-    T = len(rewards)
-    g = np.zeros(T, dtype=np.float64)
-    running = 0.0
-    for t in range(T - 1, -1, -1):
-        running = float(rewards[t]) + gamma * running
-        g[t] = running
-    return g
+    return discounted_cumsum(rewards, gamma)
+
+
+def discounted_cumsum(x: np.ndarray, discount: float) -> np.ndarray:
+    """y_t = Σ_k discount^k x_{t+k}, as a reverse-time linear filter."""
+    x = np.asarray(x, dtype=np.float64)
+    return lfilter([1.0], [1.0, -discount], x[::-1])[::-1].copy()
+
+
+def predict_flat(estimator, obs: np.ndarray, chunk_size: int = 65536) -> np.ndarray:
+    """V_est for a (n, obs_dim) array, in chunks to bound memory."""
+    return np.concatenate([
+        np.asarray(estimator.predict(obs[i:i + chunk_size].astype(np.float32))).reshape(-1)
+        for i in range(0, len(obs), chunk_size)
+    ])
+
+
+def predict_episodes(estimator, obs_list, chunk_size: int = 65536):
+    """V_est for a list of variable-length episodes using a few large predict calls."""
+    if len(obs_list) == 0:
+        return []
+    lengths = [len(o) for o in obs_list]
+    values = predict_flat(estimator, np.concatenate(obs_list, axis=0), chunk_size)
+    return np.split(values, np.cumsum(lengths)[:-1])

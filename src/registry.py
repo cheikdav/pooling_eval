@@ -194,6 +194,7 @@ def get_eval_params(config: ExperimentConfig) -> dict:
             'n_states_max': ev.reset_states.n_states_max,
             'n_rollouts': ev.reset_states.n_rollouts,
             'n_rollouts_keep': ev.reset_states.n_rollouts_keep,
+            'rollouts_keep_lambda_max': ev.reset_states.rollouts_keep_lambda_max,
         },
         'gradient_reference': {
             'baseline': ev.gradient_reference.baseline,
