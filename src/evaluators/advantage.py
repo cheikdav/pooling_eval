@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import ExperimentConfig
-from src.evaluators._common import gae_advantage, lam_dir, load_v_estimator, results_root
+from src.evaluators._common import gae_advantage, lam_dir, load_v_estimator, predict_episodes, results_root
 
 
 def main():
@@ -37,12 +37,9 @@ def main():
     estimator = load_v_estimator(config, args.method, args.n_episodes, args.batch_idx)
 
     # A_pred at the *initial* (s, a) of each rollout = advs[0] from GAE-λ.
-    a_preds = np.empty(len(obs_list), dtype=np.float64)
-    for k, (obs, rew) in enumerate(zip(obs_list, rew_list)):
-        obs_f = obs.astype(np.float32)
-        values = np.asarray(estimator.predict(obs_f)).reshape(-1)
-        advs = gae_advantage(rew, values, gamma, args.lam, last_value=0.0)
-        a_preds[k] = advs[0]
+    values_list = predict_episodes(estimator, obs_list)
+    a_preds = np.array([gae_advantage(rew, values, gamma, args.lam, last_value=0.0)[0]
+                        for rew, values in zip(rew_list, values_list)], dtype=np.float64)
 
     df = pd.DataFrame({
         'batch_name': str(args.batch_idx),
