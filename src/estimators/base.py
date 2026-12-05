@@ -9,8 +9,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import pytorch_lightning as pl
-from torch.utils.data import DataLoader, Subset
 
+from src.data_preprocessing import make_loader
 from src.estimators.feature_extractors import (
     FeatureExtractor,
     create_feature_extractor,
@@ -144,13 +144,7 @@ class ValueEstimator(pl.LightningModule):
         # Pre-training pass over ACTIVE states only — the normalizer and reward
         # stats should reflect the data that drives gradients/loss.
         self.feature_extractor.train()
-        ds = self._pre_train_dataset
-        if hasattr(ds, 'active'):
-            active_idx = ds.active.nonzero(as_tuple=True)[0].tolist()
-            pre_ds = Subset(ds, active_idx)
-        else:
-            pre_ds = ds
-        loader = DataLoader(pre_ds, batch_size=self._pre_batch_size, shuffle=False)
+        loader = make_loader(self._pre_train_dataset, self._pre_batch_size, active_only=True)
         with torch.no_grad():
             for mb in loader:
                 obs = mb['observations'].to(self.device)
@@ -191,7 +185,7 @@ class ValueEstimator(pl.LightningModule):
             self.recompute_targets(self._train_dataset)
 
     def _cache_features(self, dataset):
-        loader = DataLoader(dataset, batch_size=self._pre_batch_size, shuffle=False)
+        loader = make_loader(dataset, self._pre_batch_size)
         feat_dim = self.feature_extractor.get_feature_dim()
         n = len(dataset)
         all_feat = torch.zeros(n, feat_dim)
