@@ -126,6 +126,28 @@ def _resolve_method_config(method_config, num_episodes, experiment_config):
     return resolved
 
 
+class BestScore(pl.Callback):
+    """Track the minimum of the monitored loss and the epoch it was reached."""
+
+    def __init__(self, monitor: str):
+        self.monitor = monitor
+        self.best = float('inf')
+        self.best_epoch = None
+
+    def _update(self, trainer):
+        value = trainer.callback_metrics.get(self.monitor)
+        if value is not None and float(value) < self.best:
+            self.best, self.best_epoch = float(value), trainer.current_epoch + 1  # 1-indexed
+
+    def on_validation_end(self, trainer, pl_module):
+        if self.monitor.startswith('val/'):
+            self._update(trainer)
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        if not self.monitor.startswith('val/'):
+            self._update(trainer)
+
+
 def train_single_estimator(
     method_config: BaseEstimatorConfig,
     train_batch: dict,
@@ -139,7 +161,11 @@ def train_single_estimator(
     sweep_mode: bool = False,
     log_frequency: int = 10,
 ):
-    """Train one estimator via pl.Trainer and return (best_mc_loss, trained_module)."""
+    """Train one estimator via pl.Trainer.
+
+    Returns (best_mc_loss, trained_module, train_info). Outside sweep mode the
+    module holds the best weights, which are also saved to checkpoint_dir.
+    """
     gamma = config.value_estimators.training.gamma
     training_config = config.value_estimators.training
     obs_dim = train_batch['observations'].shape[-1]
@@ -178,7 +204,9 @@ def train_single_estimator(
 
     # Callbacks
     monitor = 'val/mc_loss' if has_val else 'train/mc_loss'
+    best_cb = BestScore(monitor)
     callbacks = [
+        best_cb,
         EarlyStopping(monitor=monitor, mode='min', patience=patience,
                       min_delta=training_config.convergence_threshold),
     ]
@@ -187,7 +215,7 @@ def train_single_estimator(
         ckpt_cb = ModelCheckpoint(
             dirpath=str(checkpoint_dir), filename='estimator',
             monitor=monitor, mode='min', save_top_k=1,
-            save_weights_only=False, enable_version_counter=False,
+            save_weights_only=True, enable_version_counter=False,
         )
         callbacks.append(ckpt_cb)
 
@@ -226,21 +254,24 @@ def train_single_estimator(
     val_loader = (make_loader(validation_dataset, batch_size, active_only=True)
                   if validation_dataset is not None else None)
 
+    start = time.perf_counter()
     trainer.fit(module, train_loader, val_loader)
+    train_info = {
+        'best_epoch': best_cb.best_epoch,
+        'epochs_trained': trainer.current_epoch,
+        'max_epochs': max_epochs,
+        'stopped_early': trainer.current_epoch < max_epochs,
+        'train_seconds': round(time.perf_counter() - start, 2),
+    }
 
-    # Recover best loss + load best weights into the in-memory module
-    if ckpt_cb is not None and ckpt_cb.best_model_score is not None:
-        best_mc_loss = float(ckpt_cb.best_model_score.item())
-        if ckpt_cb.best_model_path:
-            best = torch.load(ckpt_cb.best_model_path, map_location=module.device,
-                              weights_only=False)
-            module.load_state_dict(best['state_dict'], strict=False)
-            module.on_load_checkpoint(best)
-    else:
-        metric = trainer.callback_metrics.get(monitor)
-        best_mc_loss = float(metric.item()) if metric is not None else float('inf')
+    # Load best weights into the in-memory module
+    if ckpt_cb is not None and ckpt_cb.best_model_path:
+        best = torch.load(ckpt_cb.best_model_path, map_location=module.device,
+                          weights_only=False)
+        module.load_state_dict(best['state_dict'], strict=False)
+        module.on_load_checkpoint(best)
 
-    return best_mc_loss, module
+    return best_cb.best, module, train_info
 
 
 def train_one_estimator(
@@ -293,7 +324,7 @@ def train_one_estimator(
 
     print(f"\nTraining {method_name}  batch={batch_name}  n_ep={n_episodes}")
 
-    best_mc_loss, module = train_single_estimator(
+    best_mc_loss, module, train_info = train_single_estimator(
         method_config, train_batch, validation_dataset, config, method_name, batch_name,
         n_episodes, use_wandb=use_wandb, checkpoint_dir=episodes_dir,
         sweep_mode=sweep_mode, log_frequency=log_freq,
@@ -311,6 +342,7 @@ def train_one_estimator(
             'batch_name': batch_name,
             'n_episodes': n_episodes,
             'final_mc_loss': best_mc_loss,
+            **train_info,
         }
         with open(episodes_dir / "training_stats.json", 'w') as f:
             json.dump(stats, f, indent=2)
@@ -338,12 +370,13 @@ def train_one_estimator(
                 'activation': config.network.activation,
             },
             'data_metadata': data_metadata,
+            **train_info,  # last, so the resolved max_epochs wins over the global one
         }
         with open(episodes_dir / "estimator_metadata.json", 'w') as f:
             json.dump(estimator_metadata, f, indent=2)
 
     print(f"Training complete for {method_name} batch_{batch_name} n_ep={n_episodes}.")
-    return {'num_episodes': n_episodes, 'best_mc_loss': best_mc_loss}
+    return {'num_episodes': n_episodes, 'best_mc_loss': best_mc_loss, **train_info}
 
 
 def main():
