@@ -26,13 +26,10 @@ def chunked(traj_list, K):
     return [traj_list[k::K] for k in range(K)]
 
 
-def precompute_advantages(traj_chunk, estimator, gamma, lam):
-    """For each trajectory in chunk: compute V_est on obs, then GAE-λ. Returns list of (obs, act, adv)."""
-    if not traj_chunk:
-        return []
-    values_list = predict_episodes(estimator, [traj['observations'] for traj in traj_chunk])
+def precompute_advantages(traj_chunk, values_chunk, gamma, lam):
+    """GAE-λ for each trajectory in chunk from precomputed V_est. Returns list of (obs, act, adv)."""
     out = []
-    for traj, values in zip(traj_chunk, values_list):
+    for traj, values in zip(traj_chunk, values_chunk):
         obs = traj['observations'].astype(np.float32)
         act = traj['actions'].astype(np.float32)
         advs = gae_advantage(traj['rewards'], values, gamma, lam, last_value=0.0).astype(np.float32)
@@ -73,7 +70,7 @@ def main():
     parser.add_argument("--method", required=True)
     parser.add_argument("--n-episodes", type=int, required=True)
     parser.add_argument("--batch-idx", type=int, required=True)
-    parser.add_argument("--lam", type=float, required=True)
+    parser.add_argument("--lams", type=float, nargs="+", required=True, help="GAE lambdas")
     args = parser.parse_args()
 
     config = ExperimentConfig.from_yaml(args.config)
@@ -104,58 +101,58 @@ def main():
     for p in model.policy.parameters():
         p.requires_grad_(True)
 
-    chunks = chunked(traj_list, K)
-    rows = []
-    all_obs, all_act, all_adv = [], [], []
+    values_list = predict_episodes(estimator, [traj['observations'] for traj in traj_list])
+    traj_chunks, value_chunks = chunked(traj_list, K), chunked(values_list, K)
+    g_true_ref = np.load(ref_path, allow_pickle=False)['grad']
 
-    for k, chunk in enumerate(chunks):
-        adv_data = precompute_advantages(chunk, estimator, gamma, args.lam)
-        chunk_grads = gradient_at_checkpoints(model, adv_data, checkpoints)
-        for cp, ntrans, g in chunk_grads:
-            rows.append({
-                'batch_name': str(args.batch_idx),
-                'lambda': args.lam,
-                'chunk_idx': str(k),
-                'n_transitions_checkpoint': cp,
-                'n_transitions_actual': ntrans,
-                'cos_sim': None,   # filled in below once g_ref_est is known
-                'grad_norm': float(np.linalg.norm(g)),
-            })
-            rows[-1]['_grad'] = g  # stash for cos_sim computation
+    for lam in args.lams:
+        rows = []
+        all_obs, all_act, all_adv = [], [], []
+        for k, (chunk, chunk_values) in enumerate(zip(traj_chunks, value_chunks)):
+            adv_data = precompute_advantages(chunk, chunk_values, gamma, lam)
+            chunk_grads = gradient_at_checkpoints(model, adv_data, checkpoints)
+            for cp, ntrans, g in chunk_grads:
+                rows.append({
+                    'batch_name': str(args.batch_idx),
+                    'lambda': lam,
+                    'chunk_idx': str(k),
+                    'n_transitions_checkpoint': cp,
+                    'n_transitions_actual': ntrans,
+                    'cos_sim': None,   # filled in below once g_ref_est is known
+                    'grad_norm': float(np.linalg.norm(g)),
+                })
+                rows[-1]['_grad'] = g  # stash for cos_sim computation
 
-        for obs, act, adv in adv_data:
-            all_obs.append(obs)
-            all_act.append(act)
-            all_adv.append(adv)
+            for obs, act, adv in adv_data:
+                all_obs.append(obs)
+                all_act.append(act)
+                all_adv.append(adv)
 
-    obs_full = np.concatenate(all_obs, axis=0)
-    act_full = np.concatenate(all_act, axis=0)
-    adv_full = np.concatenate(all_adv, axis=0)
-    g_ref_est = compute_surrogate_gradient(model, obs_full, act_full, adv_full)
+        obs_full = np.concatenate(all_obs, axis=0)
+        act_full = np.concatenate(all_act, axis=0)
+        adv_full = np.concatenate(all_adv, axis=0)
+        g_ref_est = compute_surrogate_gradient(model, obs_full, act_full, adv_full)
 
-    for row in rows:
-        row['cos_sim'] = cosine_sim(row.pop('_grad'), g_ref_est)
+        for row in rows:
+            row['cos_sim'] = cosine_sim(row.pop('_grad'), g_ref_est)
 
-    grt = np.load(ref_path, allow_pickle=False)
-    g_true_ref = grt['grad']
-    rows.append({
-        'batch_name': str(args.batch_idx),
-        'lambda': args.lam,
-        'chunk_idx': 'ref',
-        'n_transitions_checkpoint': int(len(adv_full)),
-        'n_transitions_actual': int(len(adv_full)),
-        'cos_sim': cosine_sim(g_ref_est, g_true_ref),
-        'grad_norm': float(np.linalg.norm(g_ref_est)),
-    })
+        rows.append({
+            'batch_name': str(args.batch_idx),
+            'lambda': lam,
+            'chunk_idx': 'ref',
+            'n_transitions_checkpoint': int(len(adv_full)),
+            'n_transitions_actual': int(len(adv_full)),
+            'cos_sim': cosine_sim(g_ref_est, g_true_ref),
+            'grad_norm': float(np.linalg.norm(g_ref_est)),
+        })
 
-    df = pd.DataFrame(rows)
-    out_dir = (results_root(config, args.method) / "gradient" / lam_dir(args.lam)
-               / str(args.n_episodes) / f"batch_{args.batch_idx}")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "metrics.parquet"
-    df.to_parquet(out_path, index=False)
-    print(f"Saved {len(df)} rows to {out_path}")
-
+        df = pd.DataFrame(rows)
+        out_dir = (results_root(config, args.method) / "gradient" / lam_dir(lam)
+                   / str(args.n_episodes) / f"batch_{args.batch_idx}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / "metrics.parquet"
+        df.to_parquet(out_path, index=False)
+        print(f"Saved {len(df)} rows to {out_path}")
 
 if __name__ == "__main__":
     main()

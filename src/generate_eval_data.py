@@ -117,62 +117,54 @@ def sample_states(trajectories: List[Dict[str, np.ndarray]],
     return states
 
 
+def rollout_keep_horizon(gamma: float, lambda_max: float, tol: float = 1e-6) -> int:
+    """Steps of a Q-rollout to store so GAE-λ at step 0 is exact up to `tol`.
+
+    A_GAE-λ(s_0) = Σ_k (γλ)^k δ_k, so steps with (γλ)^k < tol are negligible for
+    every λ <= lambda_max. λ = 1 is handled separately from the stored full return.
+    """
+    return int(np.ceil(np.log(tol) / np.log(gamma * lambda_max)))
+
+
 def _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic,
-             vec_normalize, initial_action=None, record=False):
+             vec_normalize, initial_action=None, record_steps=0):
     """Reset to (qpos, qvel), optionally play initial_action, then play policy until done.
 
-    Returns the discounted return (and the per-step trajectory if record=True).
+    Returns the discounted return. If record_steps > 0, also returns the raw
+    (unnormalized) observations and rewards of the first record_steps steps.
     """
     env.reset()
     restore_full_state(env, qpos, qvel)
-    obs = get_obs(env)
-    if vec_normalize is not None:
-        obs = vec_normalize.normalize_obs(obs[None])[0]
+    raw_obs = get_obs(env)
+    normalize = (lambda o: vec_normalize.normalize_obs(o[None])[0]) if vec_normalize is not None else (lambda o: o)
 
     total = 0.0
     discount = 1.0
     step = 0
     done = truncated = False
+    obs_list, rew_list = [], []
 
-    if record:
-        obs_list, act_list, rew_list, done_list = [], [], [], []
-
-    if initial_action is not None:
-        if record:
-            obs_list.append(obs.copy())
-            act_list.append(np.asarray(initial_action).copy())
-        obs, reward, done, truncated, _ = env.step(initial_action)
-        if vec_normalize is not None:
-            obs = vec_normalize.normalize_obs(obs[None])[0]
-        total += reward
-        if record:
+    def play(action):
+        nonlocal raw_obs, total, discount, step, done, truncated
+        if step < record_steps:
+            obs_list.append(raw_obs.copy())
+        raw_obs, reward, done, truncated, _ = env.step(action)
+        if step < record_steps:
             rew_list.append(float(reward))
-            done_list.append(bool(done or truncated))
-        discount *= gamma
-        step = 1
-
-    while not (done or truncated) and step < max_steps:
-        if record:
-            obs_list.append(obs.copy())
-        action, _ = model.predict(obs, deterministic=deterministic)
-        if record:
-            act_list.append(np.asarray(action).copy())
-        obs, reward, done, truncated, _ = env.step(action)
-        if vec_normalize is not None:
-            obs = vec_normalize.normalize_obs(obs[None])[0]
         total += discount * reward
-        if record:
-            rew_list.append(float(reward))
-            done_list.append(bool(done or truncated))
         discount *= gamma
         step += 1
 
-    if record:
+    if initial_action is not None:
+        play(initial_action)
+    while not (done or truncated) and step < max_steps:
+        action, _ = model.predict(normalize(raw_obs), deterministic=deterministic)
+        play(action)
+
+    if record_steps > 0:
         return total, {
-            'observations': np.array(obs_list),
-            'actions': np.array(act_list),
-            'rewards': np.array(rew_list),
-            'dones': np.array(done_list),
+            'observations': np.array(obs_list, dtype=np.float32),
+            'rewards': np.array(rew_list, dtype=np.float32),
         }
     return total
 
@@ -180,7 +172,7 @@ def _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic,
 def _process_state(args):
     """Worker: V and Q rollouts for one state. Records first n_rollouts_keep Q-rollouts."""
     (state_idx, qpos, qvel, action, env_name, policy_path, algorithm,
-     max_episode_steps, n_rollouts, n_rollouts_keep, gamma, deterministic,
+     max_episode_steps, n_rollouts, n_rollouts_keep, keep_horizon, gamma, deterministic,
      vec_normalize_path) = args
 
     AlgorithmClass = ALGORITHM_MAP[algorithm]
@@ -207,16 +199,24 @@ def _process_state(args):
     for k in range(n_rollouts):
         if k < n_rollouts_keep:
             ret, traj = _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic,
-                                 vec_normalize, initial_action=action, record=True)
+                                 vec_normalize, initial_action=action, record_steps=keep_horizon)
             kept_trajs.append(traj)
         else:
             ret = _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic,
                            vec_normalize, initial_action=action)
         q_returns.append(ret)
     q_returns = np.array(q_returns)
+    kept = None
+    if kept_trajs:
+        kept = {
+            'observations': np.concatenate([t['observations'] for t in kept_trajs]),
+            'rewards': np.concatenate([t['rewards'] for t in kept_trajs]),
+            'lengths': np.array([len(t['rewards']) for t in kept_trajs], dtype=np.int32),
+            'returns': q_returns[:len(kept_trajs)].copy(),
+        }
 
     env.close()
-    return state_idx, v_returns, q_returns, kept_trajs
+    return state_idx, v_returns, q_returns, kept
 
 
 def generate_reset_states(config: ExperimentConfig, policy_path: Path,
@@ -226,6 +226,7 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
     gamma = config.value_estimators.training.gamma
     env_params = config.get_data_env_params()
     n_keep = min(rs.n_rollouts_keep, rs.n_rollouts)
+    keep_horizon = rollout_keep_horizon(gamma, rs.rollouts_keep_lambda_max)
 
     stride = rs.state_stride
     if stride == "auto":
@@ -233,7 +234,8 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
     stride = int(stride)
 
     print(f"\nReset-states mode: stride={stride}, n_seed_trajectories={rs.n_seed_trajectories}, "
-          f"n_states_max={rs.n_states_max}, n_rollouts={rs.n_rollouts}, n_rollouts_keep={n_keep}")
+          f"n_states_max={rs.n_states_max}, n_rollouts={rs.n_rollouts}, n_rollouts_keep={n_keep}, "
+          f"keep_horizon={keep_horizon} (lambda_max={rs.rollouts_keep_lambda_max})")
 
     print("Generating seed trajectories...")
     seed_trajs = []
@@ -257,7 +259,7 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
     args_list = [
         (i, s['qpos'], s['qvel'], s['action'],
          config.environment.name, str(policy_path), config.policy.algorithm,
-         env_params['max_episode_steps'], rs.n_rollouts, n_keep, gamma,
+         env_params['max_episode_steps'], rs.n_rollouts, n_keep, keep_horizon, gamma,
          config.data_generation.deterministic_policy,
          str(vec_normalize_path) if vec_normalize_path else None)
         for i, s in enumerate(states)
@@ -289,10 +291,8 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
         'advantage_stderr': np.zeros(n_states),
     }
 
-    rollouts_obs, rollouts_act, rollouts_rew, rollouts_done = [], [], [], []
-    rollouts_state_idx, rollouts_idx = [], []
-
-    for state_idx, v, q, kept_trajs in results:
+    kept_list = []
+    for state_idx, v, q, kept in results:
         out['v_mean'][state_idx] = v.mean()
         out['v_std'][state_idx] = v.std(ddof=1)
         out['v_stderr'][state_idx] = out['v_std'][state_idx] / np.sqrt(n)
@@ -303,13 +303,10 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
         out['advantage_stderr'][state_idx] = np.sqrt(
             out['v_stderr'][state_idx] ** 2 + out['q_stderr'][state_idx] ** 2
         )
-        for k, traj in enumerate(kept_trajs):
-            rollouts_obs.append(traj['observations'])
-            rollouts_act.append(traj['actions'])
-            rollouts_rew.append(traj['rewards'])
-            rollouts_done.append(traj['dones'])
-            rollouts_state_idx.append(state_idx)
-            rollouts_idx.append(k)
+        if kept is not None:
+            kept['state_idx'] = np.full(len(kept['lengths']), state_idx, dtype=np.int32)
+            kept['rollout_idx'] = np.arange(len(kept['lengths']), dtype=np.int32)
+            kept_list.append(kept)
 
     np.savez_compressed(output_path, **out)
     print(f"Saved reset-states ground truth to {output_path}")
@@ -318,17 +315,14 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
     print(f"  A: mean={out['advantage_mean'].mean():.3f}, mean_stderr={out['advantage_stderr'].mean():.3f}")
 
     if n_keep > 0:
-        rollouts_out = {
-            'state_idx': np.array(rollouts_state_idx),
-            'rollout_idx': np.array(rollouts_idx),
-            'observations': np.array(rollouts_obs, dtype=object),
-            'actions': np.array(rollouts_act, dtype=object),
-            'rewards': np.array(rollouts_rew, dtype=object),
-            'dones': np.array(rollouts_done, dtype=object),
-        }
+        # Flat float32 arrays; rollout i spans lengths[i] rows. Only the first
+        # keep_horizon steps are stored; `returns` is the full discounted return.
+        rollouts_out = {k: np.concatenate([d[k] for d in kept_list]) for k in kept_list[0]}
+        rollouts_out.update(keep_horizon=np.int64(keep_horizon), gamma=np.float64(gamma),
+                            lambda_max=np.float64(rs.rollouts_keep_lambda_max))
         np.savez_compressed(rollouts_output_path, **rollouts_out)
-        print(f"Saved {len(rollouts_obs)} Q-rollout trajectories ({n_keep} per state) "
-              f"to {rollouts_output_path}")
+        print(f"Saved {len(rollouts_out['lengths'])} Q-rollouts ({n_keep} per state, "
+              f"first {keep_horizon} steps each) to {rollouts_output_path}")
 
 
 # --- Reference gradient (eval-data level) -----------------------------------
