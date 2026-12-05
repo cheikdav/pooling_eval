@@ -23,6 +23,7 @@ import copy
 import json
 import math
 import time
+import zlib
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
@@ -88,6 +89,16 @@ def load_batch_data(batch_path: Path, max_episodes: int = None) -> dict:
         else:
             batch[key] = data[key]
     return batch
+
+
+def stable_seed(base_seed: int, *parts) -> int:
+    """Derive a seed from base_seed and parts that is identical in every process.
+
+    Python's hash() of strings is randomized per process (PYTHONHASHSEED), so it
+    cannot be used for reproducible seeds.
+    """
+    key = "/".join(str(p) for p in parts).encode()
+    return base_seed + zlib.crc32(key) % (2**31)
 
 
 def apply_tuned_hyperparams(method_config: BaseEstimatorConfig, tuned_path: Path):
@@ -268,8 +279,8 @@ def train_one_estimator(
         tuned_path = config.get_estimator_dir(method_config) / "sweeps" / "tuned_hyperparams.json"
         method_config = apply_tuned_hyperparams(method_config, tuned_path)
 
-    train_seed = (config.value_estimators.training.seed
-                  + hash((method_name, batch_name, n_episodes)) % (2**31))
+    train_seed = stable_seed(config.value_estimators.training.seed,
+                             method_name, batch_name, n_episodes)
     pl.seed_everything(train_seed, workers=True)
 
     # Validation batch
