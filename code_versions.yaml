@@ -2,5 +2,5 @@
 # Used to separate experiment outputs produced by different code versions.
 policy: 1
 data: 1
-estimator: 1
+estimator: 2
 evaluation: 1
