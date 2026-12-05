@@ -21,6 +21,7 @@ if ("CUDA_VISIBLE_DEVICES" not in os.environ
 import argparse
 import copy
 import json
+import math
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -169,11 +170,16 @@ def train_single_estimator(
         reward_centering=reward_centering,
     )
 
+    # Validate every eval_frequency epochs (at least once). Lightning counts
+    # EarlyStopping patience in validation checks, so convert it from epochs.
+    has_val = validation_dataset is not None
+    val_every = max(1, min(training_config.eval_frequency, max_epochs)) if has_val else 1
+    patience = math.ceil(training_config.convergence_patience / val_every)
+
     # Callbacks
-    monitor = 'val/mc_loss' if validation_dataset is not None else 'train/mc_loss'
+    monitor = 'val/mc_loss' if has_val else 'train/mc_loss'
     callbacks = [
-        EarlyStopping(monitor=monitor, mode='min',
-                      patience=training_config.convergence_patience,
+        EarlyStopping(monitor=monitor, mode='min', patience=patience,
                       min_delta=training_config.convergence_threshold),
     ]
     ckpt_cb = None
@@ -210,6 +216,7 @@ def train_single_estimator(
         enable_progress_bar=False,
         log_every_n_steps=max(1, log_frequency),
         num_sanity_val_steps=0,
+        check_val_every_n_epoch=val_every,
         enable_checkpointing=not sweep_mode,
         accelerator="gpu" if torch.cuda.is_available() else "cpu",
         devices=1,
