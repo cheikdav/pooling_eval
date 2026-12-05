@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import ExperimentConfig
-from src.evaluators._common import load_v_estimator, mc_returns, results_root
+from src.evaluators._common import load_v_estimator, mc_returns, predict_episodes, results_root
 
 
 def main():
@@ -29,21 +29,15 @@ def main():
 
     estimator = load_v_estimator(config, args.method, args.n_episodes, args.batch_idx)
 
-    rows = []
-    for ep_idx, (obs, rew) in enumerate(zip(obs_list, rew_list)):
-        obs_f = obs.astype(np.float32)
-        v_pred = np.asarray(estimator.predict(obs_f)).reshape(-1)
-        g = mc_returns(rew, gamma)
-        for t in range(len(obs)):
-            rows.append({
-                'episode_idx': ep_idx,
-                't': t,
-                'batch_name': str(args.batch_idx),
-                'v_pred': float(v_pred[t]),
-                'mc_return': float(g[t]),
-            })
-
-    df = pd.DataFrame(rows)
+    lengths = np.array([len(o) for o in obs_list], dtype=np.int64)
+    flat = lambda arrays: np.concatenate([np.empty(0)] + list(arrays)).astype(np.float64)
+    df = pd.DataFrame({
+        'episode_idx': np.repeat(np.arange(len(lengths), dtype=np.int64), lengths),
+        't': np.arange(lengths.sum(), dtype=np.int64) - np.repeat(np.cumsum(lengths) - lengths, lengths),
+        'batch_name': str(args.batch_idx),
+        'v_pred': flat(predict_episodes(estimator, obs_list)),
+        'mc_return': flat(mc_returns(rew, gamma) for rew in rew_list),
+    })
     out_dir = results_root(config, args.method) / "trajectory" / str(args.n_episodes) / f"batch_{args.batch_idx}"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "predictions.parquet"

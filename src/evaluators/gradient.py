@@ -17,7 +17,7 @@ import pandas as pd
 
 from src.config import ExperimentConfig
 from src.env_utils import ALGORITHM_MAP
-from src.evaluators._common import gae_advantage, lam_dir, load_v_estimator, results_root
+from src.evaluators._common import gae_advantage, lam_dir, load_v_estimator, predict_episodes, results_root
 from src.policy_gradient import compute_surrogate_gradient, cosine_sim
 
 
@@ -28,13 +28,14 @@ def chunked(traj_list, K):
 
 def precompute_advantages(traj_chunk, estimator, gamma, lam):
     """For each trajectory in chunk: compute V_est on obs, then GAE-λ. Returns list of (obs, act, adv)."""
+    if not traj_chunk:
+        return []
+    values_list = predict_episodes(estimator, [traj['observations'] for traj in traj_chunk])
     out = []
-    for traj in traj_chunk:
+    for traj, values in zip(traj_chunk, values_list):
         obs = traj['observations'].astype(np.float32)
         act = traj['actions'].astype(np.float32)
-        rew = traj['rewards']
-        values = np.asarray(estimator.predict(obs)).reshape(-1)
-        advs = gae_advantage(rew, values, gamma, lam, last_value=0.0).astype(np.float32)
+        advs = gae_advantage(traj['rewards'], values, gamma, lam, last_value=0.0).astype(np.float32)
         out.append((obs, act, advs))
     return out
 
