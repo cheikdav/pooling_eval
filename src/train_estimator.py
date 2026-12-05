@@ -31,14 +31,13 @@ import torch
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import WandbLogger
-from torch.utils.data import DataLoader, Subset
 
 from src.config import (
     ExperimentConfig, BaseEstimatorConfig, resolve_param_for_episodes,
     FeatureExtractorType,
 )
 from src.estimators import ESTIMATOR_REGISTRY
-from src.data_preprocessing import preprocess_episodes, TransitionDataset
+from src.data_preprocessing import preprocess_episodes, TransitionDataset, make_loader
 
 
 METHOD_ABBREV = {'monte_carlo': 'MC', 'td': 'TD', 'td_lambda': 'TDλ'}
@@ -216,15 +215,9 @@ def train_single_estimator(
         devices=1,
     )
 
-    train_active_idx = train_dataset.active.nonzero(as_tuple=True)[0].tolist()
-    train_loader = DataLoader(Subset(train_dataset, train_active_idx),
-                              batch_size=batch_size, shuffle=True)
-    if validation_dataset is not None:
-        val_active_idx = validation_dataset.active.nonzero(as_tuple=True)[0].tolist()
-        val_loader = DataLoader(Subset(validation_dataset, val_active_idx),
-                                batch_size=batch_size, shuffle=False)
-    else:
-        val_loader = None
+    train_loader = make_loader(train_dataset, batch_size, shuffle=True, active_only=True)
+    val_loader = (make_loader(validation_dataset, batch_size, active_only=True)
+                  if validation_dataset is not None else None)
 
     trainer.fit(module, train_loader, val_loader)
 

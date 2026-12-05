@@ -2,7 +2,8 @@
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import (BatchSampler, DataLoader, Dataset, RandomSampler,
+                              SequentialSampler, Subset)
 from typing import Dict
 
 
@@ -235,6 +236,8 @@ class TransitionDataset(Dataset):
         return len(self.observations)
 
     def __getitem__(self, idx):
+        if isinstance(idx, list):  # whole minibatch (see make_loader)
+            idx = torch.as_tensor(idx, dtype=torch.long)
         item = {
             'idx': idx,
             'observations': self.observations[idx],
@@ -251,3 +254,18 @@ class TransitionDataset(Dataset):
             item['next_features'] = self.next_features[idx]
 
         return item
+
+
+
+def make_loader(dataset: TransitionDataset, batch_size: int, shuffle: bool = False,
+                active_only: bool = False) -> DataLoader:
+    """DataLoader that fetches each minibatch with one tensor index per field.
+
+    Yields the same batches (same order, same RNG use) as
+    DataLoader(dataset, batch_size, shuffle), without per-row dicts and collation.
+    """
+    if active_only:
+        dataset = Subset(dataset, dataset.active.nonzero(as_tuple=True)[0].tolist())
+    base = RandomSampler(dataset) if shuffle else SequentialSampler(dataset)
+    return DataLoader(dataset, sampler=BatchSampler(base, batch_size, drop_last=False),
+                      batch_size=None)
