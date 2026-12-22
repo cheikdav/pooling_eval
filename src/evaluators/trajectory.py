@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import ExperimentConfig
-from src.evaluators._common import load_v_estimator, mc_returns, predict_episodes, results_root
+from src.evaluators._common import discounted_cumsum, load_v_estimator, predict_episodes, results_root
 
 
 def main():
@@ -36,7 +36,7 @@ def main():
         't': np.arange(lengths.sum(), dtype=np.int64) - np.repeat(np.cumsum(lengths) - lengths, lengths),
         'batch_name': str(args.batch_idx),
         'v_pred': flat(predict_episodes(estimator, obs_list)),
-        'mc_return': flat(mc_returns(rew, gamma) for rew in rew_list),
+        'mc_return': flat(discounted_cumsum(rew, gamma) for rew in rew_list),
     })
     out_dir = results_root(config, args.method) / "trajectory" / str(args.n_episodes) / f"batch_{args.batch_idx}"
     out_dir.mkdir(parents=True, exist_ok=True)

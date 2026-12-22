@@ -52,13 +52,8 @@ def gae_advantage(rewards: np.ndarray, values: np.ndarray, gamma: float,
     return discounted_cumsum(deltas, gamma * lam)
 
 
-def mc_returns(rewards: np.ndarray, gamma: float) -> np.ndarray:
-    """G_t = Σ γ^k r_{t+k} for one trajectory."""
-    return discounted_cumsum(rewards, gamma)
-
-
 def discounted_cumsum(x: np.ndarray, discount: float) -> np.ndarray:
-    """y_t = Σ_k discount^k x_{t+k}, as a reverse-time linear filter."""
+    """y_t = Σ_k discount^k x_{t+k} (with x = rewards, the MC return), as a reverse-time linear filter."""
     x = np.asarray(x, dtype=np.float64)
     return lfilter([1.0], [1.0, -discount], x[::-1])[::-1].copy()
 
