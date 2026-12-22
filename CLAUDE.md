@@ -142,7 +142,7 @@ by default to work around this.
 
 ```bash
 # Launch interactive dashboard for analysis
-uv run streamlit run src/analysis/app.py
+./launch_dashboard.sh   # runs: uv run streamlit run src/dashboard/app.py
 # Access at http://localhost:8501
 ```
 
@@ -213,10 +213,10 @@ The codebase is organized into two main parts:
 - `evaluate.py`: Model evaluation and prediction generation
 - `estimators/`: Value estimator implementations (Monte Carlo, TD, etc.)
 
-**Result Analysis** (`src/analysis/`):
+**Result Analysis** (`src/dashboard/`):
 - `app.py`: Streamlit dashboard for interactive visualization
-- `metrics.py`: Metric definitions and computation functions
-- `analyze_variance_ratios.ipynb`: Jupyter notebook for variance analysis
+- `metrics.py`: Metric functions and the `METRICS` registry
+- `data.py` / `discovery.py`: Load predictions and ground truth, find experiments on disk
 
 ### Configuration System (src/config.py)
 
@@ -438,32 +438,14 @@ When implementing `compute_targets()`, remember:
 
 To add a new metric for visualization in the Streamlit dashboard:
 
-1. Implement computation function in `src/analysis/metrics.py`:
-```python
-@st.cache_data
-def compute_my_metric(df, stats):
-    """Compute my custom metric."""
-    # df: raw predictions DataFrame
-    # stats: aggregated statistics DataFrame
-    result = stats.copy()
-    result['metric_value'] = # your computation here
-    return result
-```
+1. Write a pure function in `src/dashboard/metrics.py` with signature
+   `fn(mp, gt_store, baseline=None, **params) -> np.ndarray`, where `mp` is a
+   `MethodPredictions` (per-state `mean`, `variance`, ...) and `gt_store` holds ground truth.
+2. Register it in the `METRICS` dict as a `Metric(name, description, fn, ...)`. Set
+   `accepts=[...]` to the ground-truth types it needs, `comparison=True` if it needs a
+   baseline method, and optionally `plot_type`, `reference_line`, `reference_label`.
 
-2. Add metric definition to METRICS dict in `src/analysis/metrics.py`:
-```python
-METRICS = {
-    'my_metric': {
-        'name': 'My Metric Name',
-        'description': 'Description shown in UI',
-        'reference_line': 1.0,  # Optional: value for reference line (or None)
-        'reference_label': 'Baseline',  # Optional: label for reference line (or None)
-        'compute_fn': compute_my_metric  # Reference to the computation function
-    }
-}
-```
-
-The dashboard will automatically make the new metric available in the metric selector. The `compute_fn` field links the metric to its computation function, eliminating the need to manually update a dispatcher.
+The dashboard picks up registered metrics automatically.
 
 ### Device Management
 
