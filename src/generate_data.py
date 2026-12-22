@@ -2,88 +2,14 @@
 
 import argparse
 import json
+import multiprocessing as mp
 import numpy as np
 from pathlib import Path
 from typing import Dict, List
 
 from src.config import ExperimentConfig
-from src.env_utils import ALGORITHM_MAP, create_vec_env
-
-
-def collect_episodes_parallel(env, model, n_episodes: int, deterministic: bool = False,
-                              use_vec_normalize: bool = False, seed: int = None) -> List[Dict[str, np.ndarray]]:
-    """Collect multiple episodes in parallel using vectorized environments.
-
-    Runs n_envs episodes in parallel, waits for all to complete, then repeats.
-    n_envs is capped at n_episodes to avoid bias toward short episodes.
-    """
-    n_envs = env.num_envs
-    completed_episodes = []
-    first_reset = True
-
-    while len(completed_episodes) < n_episodes:
-        n_active = min(n_envs, n_episodes - len(completed_episodes))
-
-        episode_data = [
-            {'observations': [], 'actions': [], 'rewards': [], 'dones': [], 'next_observations': []}
-            for _ in range(n_active)
-        ]
-        active = [True] * n_active
-
-        if first_reset and seed is not None:
-            env.seed(seed)
-            first_reset = False
-        obs = env.reset()
-        if isinstance(obs, tuple):
-            obs = obs[0]
-
-        while any(active):
-            if use_vec_normalize:
-                original_obs = env.get_original_obs()
-            else:
-                original_obs = obs
-
-            for i in range(n_active):
-                if active[i]:
-                    episode_data[i]['observations'].append(original_obs[i].copy())
-
-            action, _ = model.predict(obs, deterministic=deterministic)
-
-            step_result = env.step(action)
-            next_obs = step_result[0]
-            rewards = step_result[1]
-            dones = step_result[2]
-            infos = step_result[3] if len(step_result) > 3 else [{} for _ in range(n_envs)]
-
-            if use_vec_normalize:
-                original_next_obs = env.get_original_obs()
-            else:
-                original_next_obs = next_obs
-
-            for i in range(n_active):
-                if active[i]:
-                    episode_data[i]['actions'].append(action[i].copy() if isinstance(action[i], np.ndarray) else action[i])
-                    episode_data[i]['rewards'].append(float(rewards[i]))
-                    episode_data[i]['dones'].append(bool(dones[i]))
-                    episode_data[i]['next_observations'].append(original_next_obs[i].copy())
-
-                    if dones[i]:
-                        info = infos[i] if isinstance(infos, (list, tuple)) else {}
-                        truncated = info.get('TimeLimit.truncated', False)
-                        completed_episodes.append({
-                            'observations': np.array(episode_data[i]['observations']),
-                            'actions': np.array(episode_data[i]['actions']),
-                            'rewards': np.array(episode_data[i]['rewards']),
-                            'dones': np.array(episode_data[i]['dones']),
-                            'next_observations': np.array(episode_data[i]['next_observations']),
-                            'truncated': truncated,
-                        })
-                        active[i] = False
-
-            obs = next_obs
-
-    np.random.shuffle(completed_episodes)
-    return completed_episodes[:n_episodes]
+from src.env_utils import ALGORITHM_MAP
+from src.rollouts import collect_episodes, worker, worker_pool
 
 
 def episodes_to_batch(episodes: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
@@ -151,10 +77,25 @@ def _compute_batch_seeds(config: ExperimentConfig):
     return seeds
 
 
+def _collect_and_save_batch(job) -> list:
+    """Worker task: collect n_train + n_val episodes and save them as two batch files."""
+    batch_name, n_train, n_val, seed, output_dir = job
+    w = worker()
+    episodes = collect_episodes(w['config'], w['policy'], n_train + n_val, seed)
+    parts = [(batch_name, episodes[:n_train])]
+    if n_val > 0:
+        parts.append((f"{batch_name}_validation", episodes[n_train:]))
+    stats = []
+    for name, eps in parts:
+        s = save_and_log_batch(episodes_to_batch(eps), Path(output_dir) / f"{name}.npz", name)
+        stats.append({**s, 'batch_seed': seed})
+    return stats
+
+
 def generate_data(config: ExperimentConfig, policy_path: Path, output_dir: Path,
-                  phase: str = "all",
-                  start_batch_idx: int = 0, end_batch_idx: int = None):
-    """Generate episode batches using trained policy.
+                  phase: str = "all", start_batch_idx: int = 0, end_batch_idx: int = None,
+                  n_workers: int = None):
+    """Generate episode batches using the trained policy, one batch per worker task.
 
     Phases:
         "all" — tuning + training
@@ -164,115 +105,56 @@ def generate_data(config: ExperimentConfig, policy_path: Path, output_dir: Path,
     valid_phases = ("all", "tuning", "training")
     if phase not in valid_phases:
         raise ValueError(f"Invalid phase '{phase}'. Must be one of {valid_phases}")
+    if config.policy.algorithm not in ALGORITHM_MAP:
+        raise ValueError(f"Unknown algorithm: {config.policy.algorithm}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-
     policy_metadata = {}
     policy_metadata_path = policy_path.parent / "policy_metadata.json"
     if policy_metadata_path.exists():
         with open(policy_metadata_path, 'r') as f:
             policy_metadata = json.load(f)
 
-    if config.policy.algorithm not in ALGORITHM_MAP:
-        raise ValueError(f"Unknown algorithm: {config.policy.algorithm}")
-
-    AlgorithmClass = ALGORITHM_MAP[config.policy.algorithm]
-    model = AlgorithmClass.load(policy_path)
-
-    vec_normalize_path = policy_path.parent / "vec_normalize.pkl" if config.policy.use_vec_normalize else None
-    env_params = config.get_data_env_params()
-    env, use_vec_normalize = create_vec_env(
-        config,
-        n_envs=config.data_generation.n_envs,
-        use_monitor=False,
-        vec_normalize_path=vec_normalize_path,
-        seed=config.data_generation.seed,
-        **env_params,
-    )
-
-    if use_vec_normalize:
-        print(f"Loaded VecNormalize stats from {vec_normalize_path}")
-
-    print(f"\nGenerating data using policy from {policy_path}")
-    print(f"Algorithm: {config.policy.algorithm}")
-    print(f"Environment: {config.environment.name}")
-    print(f"Phase: {phase}")
-    print(f"VecNormalize: {use_vec_normalize}")
-    print(f"Deterministic policy: {config.data_generation.deterministic_policy}")
-    print(f"Output directory: {output_dir}\n")
-
+    dg = config.data_generation
     batch_seeds = _compute_batch_seeds(config)
-    all_batch_stats = []
-    val_eps = config.data_generation.validation_episodes_per_batch
-
-    def collect_and_save(batch_name, n_train, n_val, seed):
-        total = n_train + n_val
-        print(f"Collecting {batch_name} ({n_train}+{n_val} val = {total} episodes)")
-        np.random.seed(seed)
-        import torch
-        torch.manual_seed(seed)
-        episodes = collect_episodes_parallel(env, model, total,
-                                             config.data_generation.deterministic_policy,
-                                             use_vec_normalize, seed=seed)
-
-        train_data = episodes_to_batch(episodes[:n_train])
-        stats = save_and_log_batch(train_data, output_dir / f"{batch_name}.npz", batch_name)
-        stats['batch_seed'] = seed
-        all_batch_stats.append(stats)
-
-        if n_val > 0:
-            val_name = f"{batch_name}_validation"
-            val_data = episodes_to_batch(episodes[n_train:])
-            val_stats = save_and_log_batch(val_data, output_dir / f"{val_name}.npz", val_name)
-            val_stats['batch_seed'] = seed
-            all_batch_stats.append(val_stats)
-
-        return total
-
-    total_episodes = 0
-
+    jobs = []
     if phase in ("all", "tuning") and 'tuning' in batch_seeds:
-        total_episodes += collect_and_save(
-            "batch_tuning", config.data_generation.tuning_episodes,
-            val_eps, batch_seeds['tuning'])
-
+        jobs.append(("batch_tuning", dg.tuning_episodes, dg.validation_episodes_per_batch,
+                     batch_seeds['tuning'], str(output_dir)))
     if phase in ("all", "training"):
-        for i in range(config.data_generation.n_batches):
+        for i in range(dg.n_batches):
             if i < start_batch_idx or (end_batch_idx is not None and i >= end_batch_idx):
                 continue
-            total_episodes += collect_and_save(
-                f"batch_{i}", config.data_generation.episodes_per_batch,
-                val_eps, batch_seeds['training'][i])
+            jobs.append((f"batch_{i}", dg.episodes_per_batch, dg.validation_episodes_per_batch,
+                         batch_seeds['training'][i], str(output_dir)))
 
-    stats_file = output_dir / "data_statistics.npz"
-    np.savez(
-        stats_file,
-        batch_stats=all_batch_stats,
-        config_seed=config.data_generation.seed,
-        total_episodes=total_episodes,
-    )
+    print(f"\nGenerating data using policy from {policy_path}")
+    print(f"Environment: {config.environment.name} | phase: {phase} | "
+          f"deterministic policy: {dg.deterministic_policy} | batches: {len(jobs)}")
+    print(f"Output directory: {output_dir}\n")
+
+    with worker_pool(config, policy_path, min(n_workers or mp.cpu_count(), max(len(jobs), 1))) as pool:
+        all_batch_stats = [s for stats in pool.imap(_collect_and_save_batch, jobs) for s in stats]
+    total_episodes = sum(n_train + n_val for _, n_train, n_val, _, _ in jobs)
+
+    np.savez(output_dir / "data_statistics.npz", batch_stats=all_batch_stats,
+             config_seed=dg.seed, total_episodes=total_episodes)
 
     data_metadata = {
         'policy_path': str(policy_path),
-        'deterministic_policy': config.data_generation.deterministic_policy,
+        'deterministic_policy': dg.deterministic_policy,
         'total_episodes': int(total_episodes),
-        'n_batches': config.data_generation.n_batches,
-        'episodes_per_batch': config.data_generation.episodes_per_batch,
-        'tuning_episodes': config.data_generation.tuning_episodes,
-        'validation_episodes_per_batch': config.data_generation.validation_episodes_per_batch,
-        'seed': config.data_generation.seed,
+        'n_batches': dg.n_batches,
+        'episodes_per_batch': dg.episodes_per_batch,
+        'tuning_episodes': dg.tuning_episodes,
+        'validation_episodes_per_batch': dg.validation_episodes_per_batch,
+        'seed': dg.seed,
         'policy_metadata': policy_metadata,
     }
-
     metadata_path = output_dir / "data_metadata.json"
     with open(metadata_path, 'w') as f:
         json.dump(data_metadata, f, indent=2)
-    print(f"Data generation metadata saved to {metadata_path}")
-
-    print(f"Data generation complete! Files saved to {output_dir}")
-    print(f"Total episodes: {total_episodes}")
-
-    env.close()
+    print(f"Data generation complete! {total_episodes} episodes saved to {output_dir}")
 
 
 def main():
@@ -289,7 +171,7 @@ def main():
     parser.add_argument("--end-batch-idx", type=int, default=None,
                         help="Stop after this training batch index (exclusive)")
     parser.add_argument("--n-workers", type=int, default=None,
-                        help="Reserved for compatibility; unused now that paired-state generation is gone")
+                        help="Parallel worker processes, one batch each at a time (default: all CPUs)")
     args = parser.parse_args()
 
     config = ExperimentConfig.from_yaml(args.config)
@@ -303,7 +185,8 @@ def main():
     generate_data(config, policy_path, output_dir,
                   phase=args.phase,
                   start_batch_idx=args.start_batch_idx,
-                  end_batch_idx=args.end_batch_idx)
+                  end_batch_idx=args.end_batch_idx,
+                  n_workers=args.n_workers)
 
 
 if __name__ == "__main__":

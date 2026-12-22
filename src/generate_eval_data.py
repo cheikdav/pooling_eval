@@ -19,47 +19,41 @@ import multiprocessing as mp
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-import gymnasium as gym
 import numpy as np
 import torch
 from tqdm import tqdm
 
 from src.config import ExperimentConfig
-from src.env_utils import ALGORITHM_MAP, create_vec_env
-from src.generate_data import collect_episodes_parallel, episodes_to_batch
+from src.env_utils import ALGORITHM_MAP
+from src.generate_data import episodes_to_batch
+from src.rollouts import BatchPolicy, collect_episodes, episode_seeds, make_envs, run_batch, worker, worker_pool
 from src.data_preprocessing import discounted_cumsum
 from src.policy_gradient import compute_surrogate_gradient
 
 
-def get_full_state(env) -> Tuple[np.ndarray, np.ndarray]:
-    return env.unwrapped.data.qpos.copy(), env.unwrapped.data.qvel.copy()
-
-
-def restore_full_state(env, qpos: np.ndarray, qvel: np.ndarray):
-    env.unwrapped.set_state(qpos, qvel)
-
-
-def get_obs(env) -> np.ndarray:
-    return env.unwrapped._get_obs()
+# Rollouts per run_batch call in reset-state mode (all start from the same state).
+ROLLOUT_BATCH = 100
 
 
 # --- Mode 1: trajectories ---------------------------------------------------
 
-def generate_trajectories(config: ExperimentConfig, model, env,
-                          use_vec_normalize: bool, output_path: Path):
+def _collect_chunk(job):
+    n, seed = job
+    w = worker()
+    return collect_episodes(w['config'], w['policy'], n, seed)
+
+
+def generate_trajectories(config: ExperimentConfig, policy_path: Path, output_path: Path,
+                          n_workers: int = None):
     n_total = config.evaluation.trajectories.n_total
     seed = config.evaluation.seed
-    print(f"\nGenerating {n_total} trajectories (seed={seed})")
+    n_workers = min(n_workers or mp.cpu_count(), n_total)
+    print(f"\nGenerating {n_total} trajectories (seed={seed}, {n_workers} workers)")
 
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-
-    episodes = collect_episodes_parallel(
-        env, model, n_total,
-        deterministic=config.data_generation.deterministic_policy,
-        use_vec_normalize=use_vec_normalize,
-        seed=seed,
-    )
+    sizes = [len(c) for c in np.array_split(np.arange(n_total), n_workers)]
+    jobs = [(n, int(episode_seeds(seed, 1, k)[0])) for k, n in enumerate(sizes)]
+    with worker_pool(config, policy_path, n_workers) as pool:
+        episodes = [ep for chunk in pool.map(_collect_chunk, jobs) for ep in chunk]
     batch = episodes_to_batch(episodes)
     np.savez_compressed(output_path, **batch)
 
@@ -70,33 +64,15 @@ def generate_trajectories(config: ExperimentConfig, model, env,
 
 # --- Mode 2: reset states ---------------------------------------------------
 
-def generate_seed_trajectory(env_name: str, max_episode_steps: int,
-                             policy_path: str, algorithm: str,
-                             deterministic: bool, seed: int) -> Dict[str, np.ndarray]:
-    """Roll out one episode under the policy, capturing per-step (qpos, qvel, obs, action)."""
-    AlgorithmClass = ALGORITHM_MAP[algorithm]
-    model = AlgorithmClass.load(policy_path)
-    env = gym.make(env_name, max_episode_steps=max_episode_steps)
-    env.reset(seed=seed)
-
-    qposs, qvels, obss, actions = [], [], [], []
-    obs = get_obs(env)
-    done = truncated = False
-    while not (done or truncated):
-        qposs.append(env.unwrapped.data.qpos.copy())
-        qvels.append(env.unwrapped.data.qvel.copy())
-        obss.append(obs.copy())
-        action, _ = model.predict(obs, deterministic=deterministic)
-        actions.append(np.asarray(action).copy())
-        obs, _, done, truncated, _ = env.step(action)
-
-    env.close()
-    return {
-        'qpos': np.array(qposs),
-        'qvel': np.array(qvels),
-        'obs': np.array(obss),
-        'actions': np.array(actions),
-    }
+def generate_seed_trajectories(config: ExperimentConfig, policy: BatchPolicy) -> List[Dict[str, np.ndarray]]:
+    """Seed trajectories with simulator state, used to sample reset states."""
+    n = config.evaluation.reset_states.n_seed_trajectories
+    seeds = [config.evaluation.seed + 1 + i for i in range(n)]
+    torch.manual_seed(config.evaluation.seed)
+    envs = make_envs(config, n)
+    results = run_batch(envs, policy, gamma=1.0, seeds=seeds, record_sim_state=True)
+    return [{'qpos': r['qpos'], 'qvel': r['qvel'], 'obs': r['observations'], 'actions': r['actions']}
+            for r in results]
 
 
 def sample_states(trajectories: List[Dict[str, np.ndarray]],
@@ -127,96 +103,37 @@ def rollout_keep_horizon(gamma: float, lambda_max: float, tol: float = 1e-6) -> 
     return int(np.ceil(np.log(tol) / np.log(gamma * lambda_max)))
 
 
-def _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic,
-             vec_normalize, initial_action=None, record_steps=0):
-    """Reset to (qpos, qvel), optionally play initial_action, then play policy until done.
-
-    Returns the discounted return. If record_steps > 0, also returns the raw
-    (unnormalized) observations and rewards of the first record_steps steps.
-    """
-    env.reset()
-    restore_full_state(env, qpos, qvel)
-    raw_obs = get_obs(env)
-    normalize = (lambda o: vec_normalize.normalize_obs(o[None])[0]) if vec_normalize is not None else (lambda o: o)
-
-    total = 0.0
-    discount = 1.0
-    step = 0
-    done = truncated = False
-    obs_list, rew_list = [], []
-
-    def play(action):
-        nonlocal raw_obs, total, discount, step, done, truncated
-        if step < record_steps:
-            obs_list.append(raw_obs.copy())
-        raw_obs, reward, done, truncated, _ = env.step(action)
-        if step < record_steps:
-            rew_list.append(float(reward))
-        total += discount * reward
-        discount *= gamma
-        step += 1
-
-    if initial_action is not None:
-        play(initial_action)
-    while not (done or truncated) and step < max_steps:
-        action, _ = model.predict(normalize(raw_obs), deterministic=deterministic)
-        play(action)
-
-    if record_steps > 0:
-        return total, {
-            'observations': np.array(obs_list, dtype=np.float32),
-            'rewards': np.array(rew_list, dtype=np.float32),
-        }
-    return total
-
-
 def _process_state(args):
-    """Worker: V and Q rollouts for one state. Records first n_rollouts_keep Q-rollouts."""
-    (state_idx, qpos, qvel, action, env_name, policy_path, algorithm,
-     max_episode_steps, n_rollouts, n_rollouts_keep, keep_horizon, gamma, deterministic,
-     vec_normalize_path) = args
-
-    AlgorithmClass = ALGORITHM_MAP[algorithm]
-    model = AlgorithmClass.load(policy_path)
-    env = gym.make(env_name, max_episode_steps=max_episode_steps)
-
-    vec_normalize = None
-    if vec_normalize_path is not None and Path(vec_normalize_path).exists():
-        from stable_baselines3.common.vec_env import VecNormalize, DummyVecEnv
-        dummy = DummyVecEnv([lambda: gym.make(env_name, max_episode_steps=max_episode_steps)])
-        vec_normalize = VecNormalize.load(str(vec_normalize_path), dummy)
-        vec_normalize.training = False
-        vec_normalize.norm_reward = False
-
+    """Worker task: V and Q rollouts for one state. Keeps the first n_rollouts_keep Q-rollouts."""
+    state_idx, qpos, qvel, action, n_rollouts, n_keep, keep_horizon, gamma, seed = args
+    w = worker()
+    policy = w['policy']
+    envs = w.setdefault('envs', make_envs(w['config'], ROLLOUT_BATCH))
     max_steps = int(10 / (1 - gamma))
+    torch.manual_seed(int(episode_seeds(seed, 1, state_idx)[0]))
 
-    v_returns = np.array([
-        _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic, vec_normalize)
-        for _ in range(n_rollouts)
-    ])
+    def rollouts(kind, first_action=None):
+        returns, kept = [], []
+        for c, start in enumerate(range(0, n_rollouts, ROLLOUT_BATCH)):
+            b = min(ROLLOUT_BATCH, n_rollouts - start)
+            record = keep_horizon if (first_action is not None and start < n_keep) else 0
+            results = run_batch(envs[:b], policy, gamma, seeds=episode_seeds(seed, b, state_idx, kind, c),
+                                start_state=(qpos, qvel), first_action=first_action,
+                                max_steps=max_steps, record_steps=record)
+            returns += [r['return'] for r in results]
+            kept += [r for k, r in enumerate(results) if start + k < n_keep and record]
+        return np.array(returns), kept
 
-    q_returns = []
-    kept_trajs = []
-    for k in range(n_rollouts):
-        if k < n_rollouts_keep:
-            ret, traj = _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic,
-                                 vec_normalize, initial_action=action, record_steps=keep_horizon)
-            kept_trajs.append(traj)
-        else:
-            ret = _rollout(env, model, qpos, qvel, gamma, max_steps, deterministic,
-                           vec_normalize, initial_action=action)
-        q_returns.append(ret)
-    q_returns = np.array(q_returns)
+    v_returns, _ = rollouts(kind=0)
+    q_returns, kept_rollouts = rollouts(kind=1, first_action=action)
     kept = None
-    if kept_trajs:
+    if kept_rollouts:
         kept = {
-            'observations': np.concatenate([t['observations'] for t in kept_trajs]),
-            'rewards': np.concatenate([t['rewards'] for t in kept_trajs]),
-            'lengths': np.array([len(t['rewards']) for t in kept_trajs], dtype=np.int32),
-            'returns': q_returns[:len(kept_trajs)].copy(),
+            'observations': np.concatenate([r['observations'] for r in kept_rollouts]).astype(np.float32),
+            'rewards': np.concatenate([r['rewards'] for r in kept_rollouts]).astype(np.float32),
+            'lengths': np.array([len(r['rewards']) for r in kept_rollouts], dtype=np.int32),
+            'returns': q_returns[:len(kept_rollouts)].copy(),
         }
-
-    env.close()
     return state_idx, v_returns, q_returns, kept
 
 
@@ -225,7 +142,6 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
                           n_workers: int = None):
     rs = config.evaluation.reset_states
     gamma = config.value_estimators.training.gamma
-    env_params = config.get_data_env_params()
     n_keep = min(rs.n_rollouts_keep, rs.n_rollouts)
     keep_horizon = rollout_keep_horizon(gamma, rs.rollouts_keep_lambda_max)
 
@@ -239,37 +155,22 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
           f"keep_horizon={keep_horizon} (lambda_max={rs.rollouts_keep_lambda_max})")
 
     print("Generating seed trajectories...")
-    seed_trajs = []
-    for i in range(rs.n_seed_trajectories):
-        traj = generate_seed_trajectory(
-            config.environment.name, env_params['max_episode_steps'],
-            str(policy_path), config.policy.algorithm,
-            deterministic=config.data_generation.deterministic_policy,
-            seed=config.evaluation.seed + 1 + i,
-        )
-        seed_trajs.append(traj)
+    seed_trajs = generate_seed_trajectories(config, BatchPolicy(config, policy_path, config.data_generation.deterministic_policy))
+    for i, traj in enumerate(seed_trajs):
         print(f"  Trajectory {i}: T={len(traj['obs'])}")
 
     states = sample_states(seed_trajs, stride, rs.n_states_max)
     print(f"Sampled {len(states)} states from seed trajectories")
 
-    vec_normalize_path = (
-        policy_path.parent / "vec_normalize.pkl"
-        if config.policy.use_vec_normalize else None
-    )
     args_list = [
-        (i, s['qpos'], s['qvel'], s['action'],
-         config.environment.name, str(policy_path), config.policy.algorithm,
-         env_params['max_episode_steps'], rs.n_rollouts, n_keep, keep_horizon, gamma,
-         config.data_generation.deterministic_policy,
-         str(vec_normalize_path) if vec_normalize_path else None)
+        (i, s['qpos'], s['qvel'], s['action'], rs.n_rollouts, n_keep, keep_horizon, gamma,
+         config.evaluation.seed)
         for i, s in enumerate(states)
     ]
 
-    print(f"Computing V/Q ({rs.n_rollouts} rollouts each) for {len(states)} states "
-          f"in parallel (n_workers={n_workers or 'all CPUs'})...")
-    ctx = mp.get_context("spawn")
-    with ctx.Pool(processes=n_workers) as pool:
+    print(f"Computing V/Q ({rs.n_rollouts} rollouts each, batches of {ROLLOUT_BATCH}) for "
+          f"{len(states)} states (n_workers={n_workers or 'all CPUs'})...")
+    with worker_pool(config, policy_path, n_workers) as pool:
         results = list(tqdm(pool.imap(_process_state, args_list),
                             total=len(args_list), desc="States"))
 
@@ -383,7 +284,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="Override eval data dir (default: registry-resolved {data_NNN}/eval_NNN/)")
     parser.add_argument("--n-workers", type=int, default=None,
-                        help="Workers for reset-state rollouts (default: all CPUs)")
+                        help="Parallel worker processes (default: all CPUs)")
     parser.add_argument("--mode", type=str, default="all",
                         choices=["all", "trajectories", "reset_states", "reference_gradient"])
     args = parser.parse_args()
@@ -400,21 +301,7 @@ def main():
     do_grad = args.mode in ("all", "reference_gradient") and config.evaluation.trajectories.n_total > 0
 
     if do_traj:
-        AlgorithmClass = ALGORITHM_MAP[config.policy.algorithm]
-        model = AlgorithmClass.load(policy_path)
-        vec_normalize_path = (
-            policy_path.parent / "vec_normalize.pkl"
-            if config.policy.use_vec_normalize else None
-        )
-        env_params = config.get_data_env_params()
-        env, use_vec_normalize = create_vec_env(
-            config, n_envs=config.data_generation.n_envs,
-            use_monitor=False, vec_normalize_path=vec_normalize_path,
-            seed=config.evaluation.seed, **env_params,
-        )
-        generate_trajectories(config, model, env, use_vec_normalize,
-                              output_dir / "trajectories.npz")
-        env.close()
+        generate_trajectories(config, policy_path, output_dir / "trajectories.npz", args.n_workers)
 
     if do_reset:
         generate_reset_states(config, policy_path,
