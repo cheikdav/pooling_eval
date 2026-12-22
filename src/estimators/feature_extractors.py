@@ -221,7 +221,11 @@ class PolicyRepresentationExtractor(FeatureExtractor):
 
 
 class RBFExtractor(FeatureExtractor):
-    """Extracts RBF kernel features using sklearn's RBFSampler."""
+    """RBF kernel features via sklearn's RBFSampler.
+
+    The random projection is regenerated from `seed` on load, not checkpointed:
+    a scikit-learn/numpy version change could silently change the features.
+    """
 
     def __init__(self, obs_dim: int, n_components: int = 100, gamma: float = 1.0, seed: int = 42, normalize: str = 'post'):
         self.obs_dim = obs_dim
