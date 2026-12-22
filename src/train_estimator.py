@@ -21,6 +21,7 @@ if ("CUDA_VISIBLE_DEVICES" not in os.environ
 import argparse
 import copy
 import json
+import math
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -31,14 +32,13 @@ import torch
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import WandbLogger
-from torch.utils.data import DataLoader, Subset
 
 from src.config import (
     ExperimentConfig, BaseEstimatorConfig, resolve_param_for_episodes,
     FeatureExtractorType,
 )
 from src.estimators import ESTIMATOR_REGISTRY
-from src.data_preprocessing import preprocess_episodes, TransitionDataset
+from src.data_preprocessing import preprocess_episodes, TransitionDataset, make_loader
 
 
 METHOD_ABBREV = {'monte_carlo': 'MC', 'td': 'TD', 'td_lambda': 'TDλ'}
@@ -170,11 +170,16 @@ def train_single_estimator(
         reward_centering=reward_centering,
     )
 
+    # Validate every eval_frequency epochs (at least once). Lightning counts
+    # EarlyStopping patience in validation checks, so convert it from epochs.
+    has_val = validation_dataset is not None
+    val_every = max(1, min(training_config.eval_frequency, max_epochs)) if has_val else 1
+    patience = math.ceil(training_config.convergence_patience / val_every)
+
     # Callbacks
-    monitor = 'val/mc_loss' if validation_dataset is not None else 'train/mc_loss'
+    monitor = 'val/mc_loss' if has_val else 'train/mc_loss'
     callbacks = [
-        EarlyStopping(monitor=monitor, mode='min',
-                      patience=training_config.convergence_patience,
+        EarlyStopping(monitor=monitor, mode='min', patience=patience,
                       min_delta=training_config.convergence_threshold),
     ]
     ckpt_cb = None
@@ -211,20 +216,15 @@ def train_single_estimator(
         enable_progress_bar=False,
         log_every_n_steps=max(1, log_frequency),
         num_sanity_val_steps=0,
+        check_val_every_n_epoch=val_every,
         enable_checkpointing=not sweep_mode,
         accelerator="gpu" if torch.cuda.is_available() else "cpu",
         devices=1,
     )
 
-    train_active_idx = train_dataset.active.nonzero(as_tuple=True)[0].tolist()
-    train_loader = DataLoader(Subset(train_dataset, train_active_idx),
-                              batch_size=batch_size, shuffle=True)
-    if validation_dataset is not None:
-        val_active_idx = validation_dataset.active.nonzero(as_tuple=True)[0].tolist()
-        val_loader = DataLoader(Subset(validation_dataset, val_active_idx),
-                                batch_size=batch_size, shuffle=False)
-    else:
-        val_loader = None
+    train_loader = make_loader(train_dataset, batch_size, shuffle=True, active_only=True)
+    val_loader = (make_loader(validation_dataset, batch_size, active_only=True)
+                  if validation_dataset is not None else None)
 
     trainer.fit(module, train_loader, val_loader)
 

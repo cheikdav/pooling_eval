@@ -3,9 +3,9 @@
 import copy
 from typing import Dict, Any
 import torch
-from torch.utils.data import DataLoader
 
 from .base import NeuralNetEstimator
+from src.data_preprocessing import make_loader
 
 
 def compute_lambda_returns(
@@ -101,7 +101,7 @@ class TDLambdaEstimator(NeuralNetEstimator):
         self.target_net.load_state_dict(self.value_net.state_dict())
 
         # Forward V_target over the full dataset, in order, using cached features.
-        loader = DataLoader(dataset, batch_size=self._pre_batch_size, shuffle=False)
+        loader = make_loader(dataset, self._pre_batch_size)
         n = len(dataset)
         V = torch.zeros(n, device=self.device)
         V_next = torch.zeros(n, device=self.device)
