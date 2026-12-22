@@ -27,7 +27,8 @@ from tqdm import tqdm
 from src.config import ExperimentConfig
 from src.env_utils import ALGORITHM_MAP, create_vec_env
 from src.generate_data import collect_episodes_parallel, episodes_to_batch
-from src.policy_gradient import compute_mc_returns, compute_surrogate_gradient
+from src.data_preprocessing import discounted_cumsum
+from src.policy_gradient import compute_surrogate_gradient
 
 
 def get_full_state(env) -> Tuple[np.ndarray, np.ndarray]:
@@ -354,7 +355,7 @@ def generate_reference_gradient(config: ExperimentConfig, policy_path: Path,
     act_list = list(batch['actions'])
     rew_list = list(batch['rewards'])
 
-    G_per_traj = compute_mc_returns(rew_list, gamma)
+    G_per_traj = [discounted_cumsum(r, gamma) for r in rew_list]
     G = np.concatenate(G_per_traj, axis=0)
     obs_flat = np.concatenate(obs_list, axis=0).astype(np.float32)
     act_flat = np.concatenate(act_list, axis=0).astype(np.float32)

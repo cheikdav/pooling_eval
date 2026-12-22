@@ -2,29 +2,18 @@
 
 import numpy as np
 import torch
+from scipy.signal import lfilter
 from torch.utils.data import Dataset
 from typing import Dict
 
 
-def compute_monte_carlo_returns(rewards: np.ndarray, gamma: float) -> np.ndarray:
-    """Compute discounted Monte Carlo returns from rewards.
+def discounted_cumsum(x: np.ndarray, discount: float) -> np.ndarray:
+    """y_t = Σ_k discount^k x_{t+k}, as a reverse-time linear filter (float64).
 
-    Args:
-        rewards: Array of rewards of shape (T,)
-        gamma: Discount factor
-
-    Returns:
-        Discounted returns of shape (T,)
+    With x = rewards and discount = γ this is the Monte Carlo return G_t.
     """
-    returns = np.zeros_like(rewards, dtype=np.float32)
-    running_return = 0.0
-
-    # Compute returns backward
-    for t in reversed(range(len(rewards))):
-        running_return = rewards[t] + gamma * running_return
-        returns[t] = running_return
-
-    return returns
+    x = np.asarray(x, dtype=np.float64)
+    return lfilter([1.0], [1.0, -discount], x[::-1])[::-1].copy()
 
 
 def preprocess_episodes(batch: Dict[str, np.ndarray], gamma: float, truncation_coefficient: float = 5.0) -> Dict[str, np.ndarray]:
@@ -83,7 +72,7 @@ def preprocess_episodes(batch: Dict[str, np.ndarray], gamma: float, truncation_c
         next_obs = batch['next_observations'][i]
 
         # Compute MC returns for this episode
-        mc_returns = compute_monte_carlo_returns(rewards, gamma)
+        mc_returns = discounted_cumsum(rewards, gamma)
 
         # Check if this episode was truncated
         truncated = batch.get('truncated', np.zeros(len(batch['observations']), dtype=bool))[i]

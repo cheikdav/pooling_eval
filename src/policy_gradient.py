@@ -35,20 +35,6 @@ def trainable_policy_params(model) -> List[torch.nn.Parameter]:
     return [p for p in model.policy.parameters() if p.requires_grad]
 
 
-def compute_mc_returns(rewards_list: List[np.ndarray], gamma: float) -> List[np.ndarray]:
-    """Per-trajectory MC returns: G_t = Σ γ^k r_{t+k}."""
-    out = []
-    for r in rewards_list:
-        T = len(r)
-        g = np.zeros(T, dtype=np.float64)
-        running = 0.0
-        for t in range(T - 1, -1, -1):
-            running = float(r[t]) + gamma * running
-            g[t] = running
-        out.append(g)
-    return out
-
-
 def compute_surrogate_gradient(model, obs_flat: np.ndarray, act_flat: np.ndarray,
                                adv_flat: np.ndarray) -> np.ndarray:
     """Flat ∇θ of (1/T) Σ A_t · log π_θ(a_t|s_t).

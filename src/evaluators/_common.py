@@ -4,9 +4,9 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
-from scipy.signal import lfilter
 
 from src.config import BaseEstimatorConfig, ExperimentConfig
+from src.data_preprocessing import discounted_cumsum
 from src.estimators import ESTIMATOR_REGISTRY
 
 
@@ -50,12 +50,6 @@ def gae_advantage(rewards: np.ndarray, values: np.ndarray, gamma: float,
     next_values = np.append(values[1:], last_value)
     deltas = np.asarray(rewards, dtype=np.float64) + gamma * next_values - values
     return discounted_cumsum(deltas, gamma * lam)
-
-
-def discounted_cumsum(x: np.ndarray, discount: float) -> np.ndarray:
-    """y_t = Σ_k discount^k x_{t+k} (with x = rewards, the MC return), as a reverse-time linear filter."""
-    x = np.asarray(x, dtype=np.float64)
-    return lfilter([1.0], [1.0, -discount], x[::-1])[::-1].copy()
 
 
 def predict_episodes(estimator, obs_list, chunk_size: int = 65536):

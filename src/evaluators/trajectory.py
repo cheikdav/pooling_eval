@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 
 from src.config import ExperimentConfig
-from src.evaluators._common import discounted_cumsum, load_v_estimator, predict_episodes, results_root
+from src.data_preprocessing import discounted_cumsum
+from src.evaluators._common import load_v_estimator, predict_episodes, results_root
 
 
 def main():
