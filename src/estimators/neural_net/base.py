@@ -1,5 +1,6 @@
 """Lightning-based NN value estimator."""
 
+import copy
 from typing import Dict, Any
 import numpy as np
 import torch
@@ -110,3 +111,33 @@ class NeuralNetEstimator(ValueEstimator):
             'learning_rate': self.learning_rate,
             'discount_factor': self.discount_factor,
         }
+
+
+class TargetNetEstimator(NeuralNetEstimator):
+    """NN estimator that bootstraps from a frozen copy of value_net (TD, TD(λ)).
+
+    Subclasses decide how the target net tracks value_net. The target net is
+    training-only state and is not saved in checkpoints.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.target_net = copy.deepcopy(self.value_net)
+        self.target_net.requires_grad_(False)
+        self.target_net.eval()
+
+    @torch.no_grad()
+    def bootstrap_values(self, next_features: torch.Tensor, dones: torch.Tensor) -> torch.Tensor:
+        """V_target(s'), with terminal transitions set to the (centered) terminal value."""
+        next_values = self.target_net(next_features).squeeze(-1)
+        return next_values * (1 - dones) + dones * (-self.reward_offset)
+
+    def on_save_checkpoint(self, ckpt):
+        super().on_save_checkpoint(ckpt)
+        ckpt['state_dict'] = {k: v for k, v in ckpt['state_dict'].items()
+                              if not k.startswith('target_net.')}
+
+    def on_load_checkpoint(self, ckpt):
+        super().on_load_checkpoint(ckpt)
+        if 'target_net_state_dict' in ckpt:  # older checkpoints
+            self.target_net.load_state_dict(ckpt['target_net_state_dict'])

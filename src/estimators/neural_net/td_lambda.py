@@ -1,10 +1,9 @@
 """TD(lambda) value estimator (offline, periodic target refresh)."""
 
-import copy
 from typing import Dict, Any
 import torch
 
-from .base import NeuralNetEstimator
+from .base import TargetNetEstimator
 from src.data_preprocessing import make_loader
 
 
@@ -60,7 +59,7 @@ def compute_lambda_returns(
     return V + advantages
 
 
-class TDLambdaEstimator(NeuralNetEstimator):
+class TDLambdaEstimator(TargetNetEstimator):
     """TD(lambda) with hard-snapshot target network and periodic target refresh."""
 
     def __init__(
@@ -82,10 +81,6 @@ class TDLambdaEstimator(NeuralNetEstimator):
         self.lam = lam
         self.recompute_every = recompute_every
         self.recompute_unit = recompute_unit
-        self.target_net = copy.deepcopy(self.value_net)
-        for p in self.target_net.parameters():
-            p.requires_grad = False
-        self.target_net.eval()
 
     @classmethod
     def _get_method_specific_params(cls, method_config) -> Dict[str, Any]:
@@ -112,15 +107,12 @@ class TDLambdaEstimator(NeuralNetEstimator):
             next_features = next_features.to(self.device)
             j = i + features.shape[0]
             V[i:j] = self.target_net(features).squeeze(-1)
-            V_next[i:j] = self.target_net(next_features).squeeze(-1)
+            # Same terminal handling as TD, so lambda=0 matches TD-online's targets.
+            V_next[i:j] = self.bootstrap_values(next_features, mb['dones'].to(self.device))
             i = j
 
         rewards = dataset.rewards.to(self.device) - self.mean_reward
         dones = dataset.dones.to(self.device)
-        terminal_offset = -self.reward_offset
-        # Replace V_next at terminal transitions with terminal_offset to match TD's
-        # treatment of done states (so the lambda=0 case matches TD-online's targets).
-        V_next = V_next * (1.0 - dones) + dones * terminal_offset
         episode_starts = dataset.episode_starts.to(self.device)
 
         targets = compute_lambda_returns(
@@ -133,17 +125,6 @@ class TDLambdaEstimator(NeuralNetEstimator):
             lam=self.lam,
         )
         self.cached_targets = targets.detach()
-
-    def on_save_checkpoint(self, ckpt):
-        # The target net is only needed during training; inference uses value_net.
-        super().on_save_checkpoint(ckpt)
-        ckpt['state_dict'] = {k: v for k, v in ckpt['state_dict'].items()
-                              if not k.startswith('target_net.')}
-
-    def on_load_checkpoint(self, ckpt):
-        super().on_load_checkpoint(ckpt)
-        if 'target_net_state_dict' in ckpt:  # older checkpoints
-            self.target_net.load_state_dict(ckpt['target_net_state_dict'])
 
     def get_config(self) -> Dict[str, Any]:
         cfg = super().get_config()
