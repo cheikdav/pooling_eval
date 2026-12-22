@@ -7,8 +7,8 @@ import numpy as np
 from pathlib import Path
 
 from src.config import ExperimentConfig
-from src.generate_data import collect_episodes_parallel
-from src.env_utils import ALGORITHM_MAP, create_vec_env
+from src.env_utils import ALGORITHM_MAP
+from src.rollouts import BatchPolicy, collect_episodes
 
 
 def estimate_storage(config_path: str, target_gb: float, n_batches: int = 80, sample_episodes: int = 30):
@@ -32,28 +32,11 @@ def estimate_storage(config_path: str, target_gb: float, n_batches: int = 80, sa
     if config.policy.algorithm not in ALGORITHM_MAP:
         raise ValueError(f"Unknown algorithm: {config.policy.algorithm}")
 
-    AlgorithmClass = ALGORITHM_MAP[config.policy.algorithm]
-    model = AlgorithmClass.load(policy_path)
-
-    # Create environment
-    vec_normalize_path = policy_path.parent / "vec_normalize.pkl"
-    env_params = config.get_data_env_params()
-    env, use_vec_normalize = create_vec_env(
-        config,
-        n_envs=1,
-        use_monitor=False,
-        vec_normalize_path=vec_normalize_path,
-        seed=config.data_generation.seed,
-        **env_params,
-    )
+    policy = BatchPolicy(config, policy_path, config.data_generation.deterministic_policy)
 
     # Generate sample episodes
     print(f"Generating {sample_episodes} sample episodes...")
-    episodes_list = collect_episodes_parallel(
-        env, model, sample_episodes,
-        deterministic=config.data_generation.deterministic_policy,
-        use_vec_normalize=use_vec_normalize
-    )
+    episodes_list = collect_episodes(config, policy, sample_episodes, seed=config.data_generation.seed)
 
     # Convert to batch format
     episodes_data = {
@@ -66,7 +49,6 @@ def estimate_storage(config_path: str, target_gb: float, n_batches: int = 80, sa
         'episode_returns': np.array([ep['rewards'].sum() for ep in episodes_list])
     }
 
-    env.close()
 
     # Save to temporary file to measure size
     with tempfile.NamedTemporaryFile(suffix='.npz', delete=False) as tmp_file:

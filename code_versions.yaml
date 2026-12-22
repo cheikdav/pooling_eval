@@ -1,6 +1,6 @@
 # Bump these when the corresponding code changes in a way that affects results.
 # Used to separate experiment outputs produced by different code versions.
 policy: 1
-data: 1
+data: 2
 estimator: 2
-evaluation: 2
+evaluation: 3

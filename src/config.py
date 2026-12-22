@@ -401,7 +401,7 @@ class ExperimentConfig:
 
     def _resolve_env_param(self, stage_value, env_value):
         """Resolve a per-stage override: _UNSET means use env default."""
-        if stage_value is _UNSET:
+        if stage_value == _UNSET:  # ==, not `is`: the sentinel must survive pickling to workers
             return env_value
         return stage_value
 
@@ -633,7 +633,7 @@ class ExperimentConfig:
         def dataclass_to_dict(obj):
             if hasattr(obj, '__dataclass_fields__'):
                 return {k: dataclass_to_dict(v) for k, v in obj.__dict__.items()
-                        if v is not None and v is not _UNSET and not k.startswith('_')}
+                        if v is not None and v != _UNSET and not k.startswith('_')}
             elif isinstance(obj, list):
                 return [dataclass_to_dict(item) for item in obj]
             elif isinstance(obj, Enum):
