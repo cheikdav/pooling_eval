@@ -52,14 +52,18 @@ def gae_advantage(rewards: np.ndarray, values: np.ndarray, gamma: float,
     return discounted_cumsum(deltas, gamma * lam)
 
 
+def predict_flat(estimator, obs: np.ndarray, chunk_size: int = 65536) -> np.ndarray:
+    """V_est for a (n, obs_dim) array, in chunks to bound memory."""
+    return np.concatenate([
+        np.asarray(estimator.predict(obs[i:i + chunk_size].astype(np.float32))).reshape(-1)
+        for i in range(0, len(obs), chunk_size)
+    ])
+
+
 def predict_episodes(estimator, obs_list, chunk_size: int = 65536):
     """V_est for a list of variable-length episodes using a few large predict calls."""
     if len(obs_list) == 0:
         return []
     lengths = [len(o) for o in obs_list]
-    obs = np.concatenate(obs_list, axis=0).astype(np.float32)
-    values = np.concatenate([
-        np.asarray(estimator.predict(obs[i:i + chunk_size])).reshape(-1)
-        for i in range(0, len(obs), chunk_size)
-    ])
+    values = predict_flat(estimator, np.concatenate(obs_list, axis=0), chunk_size)
     return np.split(values, np.cumsum(lengths)[:-1])

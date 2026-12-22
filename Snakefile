@@ -424,54 +424,60 @@ rule evaluate_trajectory:
         "--batch-idx {wildcards.batch} > {log} 2>&1"
 
 
-rule evaluate_advantage:
-    input:
-        ckpt=lambda wc: estimator_ckpt(METHOD_BY_EVAL_DIR[wc.eval_dir], int(wc.n_ep), int(wc.batch)),
-        rollouts=str(EVAL_DATA_DIR / "reset_states_rollouts.npz"),
-    output:
-        "{eval_dir}/results/advantage/lambda_{lam}/{n_ep}/batch_{batch}/predictions.parquet",
-    wildcard_constraints:
-        eval_dir=EVAL_DIR_ALTERNATION,
-        lam=r"[\d.]+",
-        n_ep=r"\d+",
-        batch=r"\d+",
-    params:
-        method=lambda wc: METHOD_BY_EVAL_DIR[wc.eval_dir],
-    priority: 50
-    resources:
-        mem_mb=80000,
-        runtime="30m",
-    threads: 1
-    log:
-        "{eval_dir}/results/advantage/lambda_{lam}/{n_ep}/batch_{batch}/evaluate.log",
-    shell:
-        "uv run -m src.evaluators.advantage --config {CONFIG_PATH:q} "
-        "--method {params.method} --n-episodes {wildcards.n_ep} "
-        "--batch-idx {wildcards.batch} --lam {wildcards.lam} > {log} 2>&1"
+# Advantage and gradient modes: one job per estimator evaluates every λ, so V_est
+# is predicted once and the eval data is loaded once.
+if ADV_LAMBDAS:
+    rule evaluate_advantage:
+        input:
+            ckpt=lambda wc: estimator_ckpt(METHOD_BY_EVAL_DIR[wc.eval_dir], int(wc.n_ep), int(wc.batch)),
+            rollouts=str(EVAL_DATA_DIR / "reset_states_rollouts.npz"),
+        output:
+            [f"{{eval_dir}}/results/advantage/lambda_{lam:g}/{{n_ep}}/batch_{{batch}}/predictions.parquet"
+             for lam in ADV_LAMBDAS],
+        wildcard_constraints:
+            eval_dir=EVAL_DIR_ALTERNATION,
+            n_ep=r"\d+",
+            batch=r"\d+",
+        params:
+            method=lambda wc: METHOD_BY_EVAL_DIR[wc.eval_dir],
+            lams=" ".join(f"{lam:g}" for lam in ADV_LAMBDAS),
+        priority: 50
+        resources:
+            mem_mb=32000,
+            runtime="1h",
+        threads: 1
+        log:
+            "{eval_dir}/results/advantage/logs/{n_ep}/batch_{batch}/evaluate.log",
+        shell:
+            "uv run -m src.evaluators.advantage --config {CONFIG_PATH:q} "
+            "--method {params.method} --n-episodes {wildcards.n_ep} "
+            "--batch-idx {wildcards.batch} --lams {params.lams} > {log} 2>&1"
 
 
-rule evaluate_gradient:
-    input:
-        ckpt=lambda wc: estimator_ckpt(METHOD_BY_EVAL_DIR[wc.eval_dir], int(wc.n_ep), int(wc.batch)),
-        traj=str(EVAL_DATA_DIR / "trajectories.npz"),
-        ref=str(EVAL_DATA_DIR / "reference_gradient.npz"),
-    output:
-        "{eval_dir}/results/gradient/lambda_{lam}/{n_ep}/batch_{batch}/metrics.parquet",
-    wildcard_constraints:
-        eval_dir=EVAL_DIR_ALTERNATION,
-        lam=r"[\d.]+",
-        n_ep=r"\d+",
-        batch=r"\d+",
-    params:
-        method=lambda wc: METHOD_BY_EVAL_DIR[wc.eval_dir],
-    priority: 10
-    resources:
-        mem_mb=16000,
-        runtime="1h",
-    threads: 1
-    log:
-        "{eval_dir}/results/gradient/lambda_{lam}/{n_ep}/batch_{batch}/evaluate.log",
-    shell:
-        "uv run -m src.evaluators.gradient --config {CONFIG_PATH:q} "
-        "--method {params.method} --n-episodes {wildcards.n_ep} "
-        "--batch-idx {wildcards.batch} --lam {wildcards.lam} > {log} 2>&1"
+if GRAD_LAMBDAS:
+    rule evaluate_gradient:
+        input:
+            ckpt=lambda wc: estimator_ckpt(METHOD_BY_EVAL_DIR[wc.eval_dir], int(wc.n_ep), int(wc.batch)),
+            traj=str(EVAL_DATA_DIR / "trajectories.npz"),
+            ref=str(EVAL_DATA_DIR / "reference_gradient.npz"),
+        output:
+            [f"{{eval_dir}}/results/gradient/lambda_{lam:g}/{{n_ep}}/batch_{{batch}}/metrics.parquet"
+             for lam in GRAD_LAMBDAS],
+        wildcard_constraints:
+            eval_dir=EVAL_DIR_ALTERNATION,
+            n_ep=r"\d+",
+            batch=r"\d+",
+        params:
+            method=lambda wc: METHOD_BY_EVAL_DIR[wc.eval_dir],
+            lams=" ".join(f"{lam:g}" for lam in GRAD_LAMBDAS),
+        priority: 10
+        resources:
+            mem_mb=16000,
+            runtime=f"{len(GRAD_LAMBDAS)}h",
+        threads: 1
+        log:
+            "{eval_dir}/results/gradient/logs/{n_ep}/batch_{batch}/evaluate.log",
+        shell:
+            "uv run -m src.evaluators.gradient --config {CONFIG_PATH:q} "
+            "--method {params.method} --n-episodes {wildcards.n_ep} "
+            "--batch-idx {wildcards.batch} --lams {params.lams} > {log} 2>&1"
