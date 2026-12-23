@@ -190,7 +190,7 @@ class BaseEstimatorConfig:
 
         # Resolve each field that might be a dict
         for field_name in all_annotations:
-            if field_name in ['name', 'type']:  # Skip non-resolvable fields
+            if field_name in ['name', 'type', 'tuning']:  # Skip non-resolvable fields
                 continue
             if hasattr(resolved, field_name):
                 current_value = getattr(resolved, field_name)
