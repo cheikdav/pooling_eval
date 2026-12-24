@@ -47,9 +47,13 @@ def make_envs(config: ExperimentConfig, n: int) -> list:
     return [make_env_fn(config.environment.name, use_monitor=False, **params)() for _ in range(n)]
 
 
+STEP_FIELDS = ('observations', 'actions', 'rewards', 'dones', 'next_observations')
+
+
 def run_batch(envs: Sequence, policy: BatchPolicy, gamma: float, seeds: Sequence[int],
               start_state: Optional[tuple] = None, first_action: Optional[np.ndarray] = None,
               max_steps: Optional[int] = None, record_steps: float = np.inf,
+              record_fields: Sequence[str] = STEP_FIELDS,
               record_sim_state: bool = False) -> List[Dict]:
     """Run one rollout in each env, in lockstep.
 
@@ -59,8 +63,8 @@ def run_batch(envs: Sequence, policy: BatchPolicy, gamma: float, seeds: Sequence
     limit, or after max_steps steps.
 
     Returns one dict per env with the discounted 'return', 'length', 'terminated',
-    'truncated', and for the first record_steps steps: 'observations', 'actions',
-    'rewards', 'dones', 'next_observations' (plus 'qpos', 'qvel' if record_sim_state).
+    'truncated', and for the first record_steps steps the record_fields (a subset of
+    STEP_FIELDS), plus 'qpos', 'qvel' if record_sim_state.
     """
     n = len(envs)
     obs = np.empty((n, envs[0].observation_space.shape[0]))
@@ -70,7 +74,7 @@ def run_batch(envs: Sequence, policy: BatchPolicy, gamma: float, seeds: Sequence
             env.unwrapped.set_state(*start_state)
             obs[i] = env.unwrapped._get_obs()
 
-    keys = ['observations', 'actions', 'rewards', 'dones', 'next_observations']
+    keys = list(record_fields)
     if record_sim_state:
         keys += ['qpos', 'qvel']
     rec = [{k: [] for k in keys} for _ in range(n)]
@@ -95,11 +99,16 @@ def run_batch(envs: Sequence, policy: BatchPolicy, gamma: float, seeds: Sequence
             done = terminated or truncated
             if steps[i] < record_steps:
                 r = rec[i]
-                r['observations'].append(obs[i].copy())
-                r['actions'].append(actions[j])
-                r['rewards'].append(reward)
-                r['dones'].append(done)
-                r['next_observations'].append(next_obs)
+                if 'observations' in r:
+                    r['observations'].append(obs[i].copy())
+                if 'actions' in r:
+                    r['actions'].append(actions[j])
+                if 'rewards' in r:
+                    r['rewards'].append(reward)
+                if 'dones' in r:
+                    r['dones'].append(done)
+                if 'next_observations' in r:
+                    r['next_observations'].append(next_obs)
             returns[i] += discount[i] * reward
             discount[i] *= gamma
             steps[i] += 1
