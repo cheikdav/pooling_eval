@@ -229,8 +229,7 @@ configs/
     config.yaml              # Main config (shared parameters)
     monte_carlo.yaml         # Method-specific parameters
     td.yaml
-    least_squares_mc.yaml
-    least_squares_td.yaml
+    td_lambda.yaml
 ```
 
 **Main Config (config.yaml):**
@@ -257,7 +256,7 @@ evaluation: 1  # evaluation code
 ```
 
 **Method Config Files (e.g., monte_carlo.yaml):**
-- **Type**: Estimator type (monte_carlo, td, least_squares_mc, least_squares_td)
+- **Type**: Estimator type (monte_carlo, td, td_lambda)
 - **Method-specific parameters**: Learning rate, target_update_rate, etc.
 
 **Legacy Format Support:**
@@ -309,40 +308,36 @@ Each batch contains `episodes_per_batch` full episodes with variable lengths. Ep
 
 ### Value Estimator Architecture (src/estimators/)
 
-All estimators inherit from **ValueEstimator** (base.py):
+All estimators are plain `nn.Module`s inheriting from **ValueEstimator** (`base.py`);
+the neural ones from **NeuralNetEstimator** (`neural_net/base.py`):
 
-**Common Components:**
-- **ValueNetwork**: Simple MLP (obs_dim → hidden layers → 1 value output)
-- **train_step(batch)**: Performs one gradient update (MSE loss between predictions and targets)
-- **evaluate(batch)**: Computes MSE/MAE metrics without gradient updates
-- **compute_targets(batch)**: Abstract method - each estimator implements this differently
+- **ValueNetwork**: MLP (features → hidden layers → 1 value output)
+- **compute_targets(batch)**: the algorithm-specific regression targets
+- **training_step(batch)** returns `(loss, metrics)`; **validation_step(batch)** returns the MC loss
+- **prepare_training()**: normalizer and reward-centering pass, feature caching, initial targets
+- **on_epoch_start(epoch) / on_step_start(step) / on_step_end()**: hooks the loop calls
+  (TD(λ) target refresh, TD Polyak update)
+- Constructor arguments are kept in `self.hparams`; `save_checkpoint` / `load_estimator`
+  use the same checkpoint layout as the former Lightning checkpoints, so old ones still load
 
-**Method-Specific Target Computation:**
-
-1. **MonteCarloEstimator** (monte_carlo.py)
-   - Computes full discounted returns: G_t = Σ γ^k * r_{t+k}
-   - Simple, unbiased, but high variance
-
-2. **TDEstimator** (td.py)
-   - Maintains a Polyak-averaged target network
-   - Computes TD(0) targets: r + γ * V_target(s')
-
-**Key Design Pattern**: The `compute_targets()` method returns torch tensors that serve as regression targets for training the value network. This allows different estimation strategies while sharing the same training loop.
+Estimators:
+1. **MonteCarloEstimator**: targets are discounted MC returns, cached once
+2. **TDEstimator**: TD(0) targets r + γ V_target(s') with a Polyak-averaged target network
+3. **TDLambdaEstimator**: offline λ-returns from a hard target snapshot, refreshed every
+   `recompute_every` epochs or optimizer steps
 
 ### Training Loop (src/train_estimator.py)
 
-**Early Stopping Logic:**
-- Tracks evaluation loss every `eval_frequency` epochs
-- Stops if relative improvement < `convergence_threshold` for `convergence_patience` epochs
-- Example: If loss improves by < 0.0001 for 50 consecutive evaluations, training stops
-
-**Checkpointing:**
-- Saves `estimator.pt` at the end of training
-- Saves `training_stats.json` with summary statistics
-
-**Fault Tolerance:**
-- Each estimator checks if `estimator.pt` exists before training
-- Allows resuming experiments by skipping completed jobs
+`fit()` is a plain PyTorch loop (Adam, shuffled minibatches sliced from the cached
+feature tensors):
+- Monitors the validation MC loss every `eval_frequency` epochs (the training MC loss
+  every epoch if there is no validation set)
+- Keeps the weights with the lowest monitored loss and saves them to `estimator.pt`
+- Stops early once the loss has not improved by more than `convergence_threshold`
+  (absolute) for `convergence_patience` epochs, or is not finite
+- Writes `training_stats.json` / `estimator_metadata.json` with `best_epoch`,
+  `epochs_trained`, `stopped_early` and `train_seconds`
+- Logs per-epoch metrics to W&B when enabled
 
 ### Experiment Directory Structure
 
@@ -419,12 +414,12 @@ experiments/{env_name}/                                    # e.g. Hopper-v5
 
 ### Adding New Value Estimators
 
-1. Create new file in `src/estimators/` (e.g., `my_estimator.py`)
-2. Inherit from `ValueEstimator` base class
-3. Implement `compute_targets(batch)` method
-4. Add config dataclass to `src/config.py` if method-specific params needed
-5. Update factory function in `src/train_estimator.py` (`create_estimator()`)
-6. Add method name to config's `value_estimators.methods` list
+1. Create a new file in `src/estimators/neural_net/` and inherit from `NeuralNetEstimator`
+   (or `TargetNetEstimator` to bootstrap from a target network)
+2. Implement `compute_targets(batch)`; record extra constructor args in `self.hparams`
+3. Add a config dataclass to `src/config.py` (`ESTIMATOR_CONFIG_REGISTRY`)
+4. Register the pair in `ESTIMATOR_REGISTRY` (`src/estimators/__init__.py`)
+5. Add the method name to the config's `value_estimators.methods` list
 
 ### Working with Batched Data
 

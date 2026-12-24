@@ -77,7 +77,7 @@ class TDLambdaEstimator(TargetNetEstimator):
     ):
         super().__init__(obs_dim, hidden_sizes, discount_factor, feature_extractor_save_info,
                          activation, learning_rate, device_str)
-        self.save_hyperparameters()
+        self.hparams.update(lam=lam, recompute_every=recompute_every, recompute_unit=recompute_unit)
         self.lam = lam
         self.recompute_every = recompute_every
         self.recompute_unit = recompute_unit
