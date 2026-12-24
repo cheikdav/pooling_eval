@@ -130,7 +130,7 @@ if EXP.evaluation.trajectories.n_total > 0:
 if EXP.evaluation.reset_states.n_seed_trajectories > 0:
     _eval_data_outputs.append(str(EVAL_DATA_DIR / "reset_states.npz"))
     if EXP.evaluation.reset_states.n_rollouts_keep > 0:
-        _eval_data_outputs.append(str(EVAL_DATA_DIR / "reset_states_rollouts.npz"))
+        _eval_data_outputs.append(str(EVAL_DATA_DIR / "reset_states_rollouts"))
 
 _value_outputs = (
     [value_parquet(m, n, b) for m in METHOD_NAMES for n in EPISODE_SUBSETS for b in range(N_BATCHES)]
@@ -244,7 +244,7 @@ rule generate_trajectories:
 
 _reset_states_outputs = [str(EVAL_DATA_DIR / "reset_states.npz")]
 if EXP.evaluation.reset_states.n_rollouts_keep > 0:
-    _reset_states_outputs.append(str(EVAL_DATA_DIR / "reset_states_rollouts.npz"))
+    _reset_states_outputs.append(directory(str(EVAL_DATA_DIR / "reset_states_rollouts")))
 
 
 rule generate_reset_states:
@@ -424,36 +424,44 @@ rule evaluate_trajectory:
         "--batch-idx {wildcards.batch} > {log} 2>&1"
 
 
-# Advantage and gradient modes: one job per estimator evaluates every λ, so V_est
-# is predicted once and the eval data is loaded once.
+# Advantage mode: one job evaluates a group of batches' estimators for every λ,
+# reading the stored rollouts once. Group size: --config advantage_batches_per_job=N.
+ADV_BATCHES_PER_JOB = int(config.get("advantage_batches_per_job", 10))
+ADV_GROUPS = [list(range(N_BATCHES))[i:i + ADV_BATCHES_PER_JOB]
+              for i in range(0, N_BATCHES, ADV_BATCHES_PER_JOB)]
+
 if ADV_LAMBDAS:
-    rule evaluate_advantage:
-        input:
-            ckpt=lambda wc: estimator_ckpt(METHOD_BY_EVAL_DIR[wc.eval_dir], int(wc.n_ep), int(wc.batch)),
-            rollouts=str(EVAL_DATA_DIR / "reset_states_rollouts.npz"),
-        output:
-            [f"{{eval_dir}}/results/advantage/lambda_{lam:g}/{{n_ep}}/batch_{{batch}}/predictions.parquet"
-             for lam in ADV_LAMBDAS],
-        wildcard_constraints:
-            eval_dir=EVAL_DIR_ALTERNATION,
-            n_ep=r"\d+",
-            batch=r"\d+",
-        params:
-            method=lambda wc: METHOD_BY_EVAL_DIR[wc.eval_dir],
-            lams=" ".join(f"{lam:g}" for lam in ADV_LAMBDAS),
-        priority: 50
-        resources:
-            mem_mb=32000,
-            runtime="1h",
-        threads: 1
-        log:
-            "{eval_dir}/results/advantage/logs/{n_ep}/batch_{batch}/evaluate.log",
-        shell:
-            "uv run -m src.evaluators.advantage --config {CONFIG_PATH:q} "
-            "--method {params.method} --n-episodes {wildcards.n_ep} "
-            "--batch-idx {wildcards.batch} --lams {params.lams} > {log} 2>&1"
+    for _group_idx, _batches in enumerate(ADV_GROUPS):
+        rule:
+            name: f"evaluate_advantage_group{_group_idx}"
+            input:
+                ckpts=lambda wc, batches=_batches: [
+                    estimator_ckpt(METHOD_BY_EVAL_DIR[wc.eval_dir], int(wc.n_ep), b) for b in batches],
+                rollouts=str(EVAL_DATA_DIR / "reset_states_rollouts"),
+            output:
+                [f"{{eval_dir}}/results/advantage/lambda_{lam:g}/{{n_ep}}/batch_{b}/predictions.parquet"
+                 for b in _batches for lam in ADV_LAMBDAS],
+            wildcard_constraints:
+                eval_dir=EVAL_DIR_ALTERNATION,
+                n_ep=r"\d+",
+            params:
+                method=lambda wc: METHOD_BY_EVAL_DIR[wc.eval_dir],
+                batches=" ".join(str(b) for b in _batches),
+                lams=" ".join(f"{lam:g}" for lam in ADV_LAMBDAS),
+            priority: 50
+            resources:
+                mem_mb=32000,
+                runtime=30 + 15 * len(_batches),
+            threads: 1
+            log:
+                f"{{eval_dir}}/results/advantage/logs/{{n_ep}}/group_{_batches[0]}-{_batches[-1]}.log",
+            shell:
+                "uv run -m src.evaluators.advantage --config {CONFIG_PATH:q} "
+                "--method {params.method} --n-episodes {wildcards.n_ep} "
+                "--batch-idx {params.batches} --lams {params.lams} > {log} 2>&1"
 
 
+# Gradient mode: one job per estimator evaluates every λ, so V_est is predicted once.
 if GRAD_LAMBDAS:
     rule evaluate_gradient:
         input:

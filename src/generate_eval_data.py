@@ -141,7 +141,7 @@ def _process_state(args):
 
 
 def generate_reset_states(config: ExperimentConfig, policy_path: Path,
-                          output_path: Path, rollouts_output_path: Path,
+                          output_path: Path, rollouts_output_dir: Path,
                           n_workers: int = None):
     rs = config.evaluation.reset_states
     gamma = config.value_estimators.training.gamma
@@ -225,9 +225,13 @@ def generate_reset_states(config: ExperimentConfig, policy_path: Path,
         rollouts_out = {k: np.concatenate([d[k] for d in kept_list]) for k in kept_list[0]}
         rollouts_out.update(keep_horizon=np.int64(keep_horizon), gamma=np.float64(gamma),
                             lambda_max=np.float64(rs.rollouts_keep_lambda_max))
-        np.savez_compressed(rollouts_output_path, **rollouts_out)
+        # One uncompressed .npy per array so evaluators can memory-map them
+        # (compression saved ~10% on these floats but cost a full decompress per load).
+        rollouts_output_dir.mkdir(parents=True, exist_ok=True)
+        for name, array in rollouts_out.items():
+            np.save(rollouts_output_dir / f"{name}.npy", array)
         print(f"Saved {len(rollouts_out['lengths'])} Q-rollouts ({n_keep} per state, "
-              f"first {keep_horizon} steps each) to {rollouts_output_path}")
+              f"first {keep_horizon} steps each) to {rollouts_output_dir}")
 
 
 # --- Reference gradient (eval-data level) -----------------------------------
@@ -309,7 +313,7 @@ def main():
     if do_reset:
         generate_reset_states(config, policy_path,
                               output_dir / "reset_states.npz",
-                              output_dir / "reset_states_rollouts.npz",
+                              output_dir / "reset_states_rollouts",
                               args.n_workers)
 
     if do_grad:

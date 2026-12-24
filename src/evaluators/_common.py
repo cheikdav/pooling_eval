@@ -34,6 +34,50 @@ def results_root(config: ExperimentConfig, method_name: str) -> Path:
     return config.get_eval_dir(method_config) / "results"
 
 
+class NpyRows:
+    """Rows of a .npy file, read from disk when sliced.
+
+    Unlike a memory map, this keeps virtual memory at the size of what is read,
+    which matters under SGE's h_vmem limit.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        with open(path, 'rb') as f:
+            version = np.lib.format.read_magic(f)
+            read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                           else np.lib.format.read_array_header_2_0)
+            self.shape, fortran_order, self.dtype = read_header(f)
+            self.offset = f.tell()
+        assert not fortran_order, path
+        self.row_size = int(np.prod(self.shape[1:]))
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, rows: slice) -> np.ndarray:
+        start, stop, step = rows.indices(len(self))
+        assert step == 1, "only contiguous row ranges are supported"
+        with open(self.path, 'rb') as f:
+            f.seek(self.offset + start * self.row_size * self.dtype.itemsize)
+            data = np.fromfile(f, dtype=self.dtype, count=(stop - start) * self.row_size)
+        return data.reshape((stop - start,) + tuple(self.shape[1:]))
+
+
+# Per-step arrays of the stored rollouts; read in chunks, everything else is small.
+ROLLOUT_STEP_ARRAYS = ('observations', 'rewards')
+
+
+def load_rollouts(rollouts_dir: Path) -> dict:
+    """Stored Q-rollouts: per-step arrays as NpyRows (read on slicing), the rest in memory."""
+    if not rollouts_dir.is_dir():
+        raise FileNotFoundError(
+            f"No stored Q-rollouts at {rollouts_dir}. Set "
+            f"evaluation.reset_states.n_rollouts_keep > 0 and rerun generate_eval_data.")
+    return {p.stem: NpyRows(p) if p.stem in ROLLOUT_STEP_ARRAYS else np.load(p)
+            for p in sorted(rollouts_dir.glob("*.npy"))}
+
+
 def lam_dir(lam: float) -> str:
     """Format a λ as a stable directory token, e.g. 0.95 → 'lambda_0.95'."""
     return f"lambda_{lam:g}"
