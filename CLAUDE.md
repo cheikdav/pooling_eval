@@ -96,6 +96,11 @@ uv run snakemake --executor slurm --jobs 50 \
 `threads:`, `resources: mem_mb=`, and `resources: runtime=` on each rule are
 translated automatically to the scheduler's resource request.
 
+Advantage evaluation runs one job per group of batches (default 10, set with
+`--config advantage_batches_per_job=N`): the job reads the stored Q-rollouts
+(`reset_states_rollouts/`, one uncompressed `.npy` per array) once, in chunks,
+and evaluates every estimator of the group on each chunk.
+
 ### Running Individual Stages
 
 Each stage script still has its own CLI and can be invoked directly for
