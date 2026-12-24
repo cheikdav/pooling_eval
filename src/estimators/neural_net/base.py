@@ -1,4 +1,4 @@
-"""Lightning-based NN value estimator."""
+"""Neural-network value estimators."""
 
 import copy
 from typing import Dict, Any
@@ -26,7 +26,11 @@ class NeuralNetEstimator(ValueEstimator):
         device_str: str = "auto",
     ):
         super().__init__(obs_dim, discount_factor, feature_extractor_save_info, device_str)
-        self.save_hyperparameters()
+        self.hparams.update(
+            obs_dim=obs_dim, hidden_sizes=hidden_sizes, discount_factor=discount_factor,
+            feature_extractor_save_info=feature_extractor_save_info, activation=activation,
+            learning_rate=learning_rate, device_str=device_str,
+        )
 
         self.hidden_sizes = hidden_sizes
         self.activation = activation
@@ -63,11 +67,11 @@ class NeuralNetEstimator(ValueEstimator):
     def _get_method_specific_params(cls, method_config) -> Dict[str, Any]:
         return {}
 
-    # --- Lightning hooks ---
     def configure_optimizers(self):
         return torch.optim.Adam(self.value_net.parameters(), lr=self.learning_rate)
 
-    def training_step(self, batch, batch_idx):
+    def training_step(self, batch):
+        """Return the loss and a dict of (detached) per-batch metrics."""
         features, next_features = self._get_features(batch)
         feature_batch = {
             'idx': batch['idx'],
@@ -84,21 +88,20 @@ class NeuralNetEstimator(ValueEstimator):
         with torch.no_grad():
             mc_loss = nn.functional.mse_loss(values, feature_batch['mc_returns'] - self.reward_offset)
 
-        self.log_dict({
+        metrics = {
             'train/loss': loss.detach(),
             'train/mc_loss': mc_loss,
             'train/mean_value': values.mean().detach(),
             'train/mean_target': targets.mean().detach(),
-        }, on_step=False, on_epoch=True, prog_bar=False)
-        return loss
+        }
+        return loss, metrics
 
-    def validation_step(self, batch, batch_idx):
+    @torch.no_grad()
+    def validation_step(self, batch):
+        """Return the batch's MSE to the MC returns."""
         features, _ = self._get_features(batch)
-        with torch.no_grad():
-            values = self.value_net(features).squeeze(-1)
-            mc_loss = nn.functional.mse_loss(values, batch['mc_returns'] - self.reward_offset)
-        self.log('val/mc_loss', mc_loss, on_step=False, on_epoch=True, prog_bar=False)
-        return mc_loss
+        values = self.value_net(features).squeeze(-1)
+        return nn.functional.mse_loss(values, batch['mc_returns'] - self.reward_offset)
 
     def _predict_from_features(self, features: torch.Tensor) -> np.ndarray:
         return self.value_net(features).squeeze(-1).cpu().numpy()

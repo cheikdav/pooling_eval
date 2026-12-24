@@ -22,7 +22,7 @@ class TDEstimator(TargetNetEstimator):
     ):
         super().__init__(obs_dim, hidden_sizes, discount_factor, feature_extractor_save_info,
                          activation, learning_rate, device_str)
-        self.save_hyperparameters()
+        self.hparams['target_update_rate'] = target_update_rate
         self.target_update_rate = target_update_rate
 
     @classmethod
@@ -33,7 +33,7 @@ class TDEstimator(TargetNetEstimator):
         rewards = batch['rewards'] - self.mean_reward
         return rewards + self.discount_factor * self.bootstrap_values(batch['next_features'], batch['dones'])
 
-    def on_train_batch_end(self, outputs, batch, batch_idx):
+    def on_step_end(self):
         tau = self.target_update_rate
         with torch.no_grad():
             for tp, p in zip(self.target_net.parameters(), self.value_net.parameters()):

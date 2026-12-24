@@ -22,6 +22,7 @@ import argparse
 import copy
 import json
 import math
+import random
 import time
 import zlib
 from dataclasses import asdict
@@ -30,16 +31,13 @@ from typing import Optional
 
 import numpy as np
 import torch
-import pytorch_lightning as pl
-from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
-from pytorch_lightning.loggers import WandbLogger
 
 from src.config import (
     ExperimentConfig, BaseEstimatorConfig, resolve_param_for_episodes,
     FeatureExtractorType,
 )
 from src.estimators import ESTIMATOR_REGISTRY
-from src.data_preprocessing import preprocess_episodes, TransitionDataset, make_loader
+from src.data_preprocessing import preprocess_episodes, TransitionDataset
 
 
 METHOD_ABBREV = {'monte_carlo': 'MC', 'td': 'TD', 'td_lambda': 'TDλ'}
@@ -101,6 +99,12 @@ def stable_seed(base_seed: int, *parts) -> int:
     return base_seed + zlib.crc32(key) % (2**31)
 
 
+def seed_everything(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
 def apply_tuned_hyperparams(method_config: BaseEstimatorConfig, tuned_path: Path):
     """Return a copy of method_config with values from tuned_hyperparams.json merged in."""
     if not tuned_path.exists():
@@ -137,26 +141,101 @@ def _resolve_method_config(method_config, num_episodes, experiment_config):
     return resolved
 
 
-class BestScore(pl.Callback):
-    """Track the minimum of the monitored loss and the epoch it was reached."""
+FIELDS = ('rewards', 'dones', 'mc_returns', 'features', 'next_features')
 
-    def __init__(self, monitor: str):
-        self.monitor = monitor
-        self.best = float('inf')
-        self.best_epoch = None
 
-    def _update(self, trainer):
-        value = trainer.callback_metrics.get(self.monitor)
-        if value is not None and float(value) < self.best:
-            self.best, self.best_epoch = float(value), trainer.current_epoch + 1  # 1-indexed
+def _batches(data: dict, batch_size: int, generator: Optional[torch.Generator] = None):
+    """Yield minibatches of the given tensors, in random order if a generator is given."""
+    n = len(data['idx'])
+    order = (torch.randperm(n, generator=generator, device=data['idx'].device)
+             if generator is not None else None)
+    for i in range(0, n, batch_size):
+        sel = order[i:i + batch_size] if order is not None else slice(i, i + batch_size)
+        yield {k: v[sel] for k, v in data.items()}
 
-    def on_validation_end(self, trainer, pl_module):
-        if self.monitor.startswith('val/'):
-            self._update(trainer)
 
-    def on_train_epoch_end(self, trainer, pl_module):
-        if not self.monitor.startswith('val/'):
-            self._update(trainer)
+def _active_tensors(dataset: TransitionDataset, device) -> dict:
+    """Active rows of the dataset's cached features and targets, on device."""
+    idx = dataset.active.nonzero(as_tuple=True)[0]
+    data = {k: getattr(dataset, k)[idx].to(device) for k in FIELDS}
+    data['idx'] = idx.to(device)
+    return data
+
+
+def fit(module, train_dataset, val_dataset, batch_size: int, max_epochs: int,
+        val_every: int, patience: int, min_delta: float, log_fn=None):
+    """Train `module` with Adam, keeping the weights with the lowest monitored loss.
+
+    Monitors the validation MC loss every `val_every` epochs, or the training
+    MC loss every epoch without a validation set. Stops when the monitored loss
+    has not improved by more than `min_delta` for `patience` checks, or is not
+    finite. Loads the best weights into `module` before returning train info.
+    """
+    module.prepare_training()
+    device = module.device
+    train = _active_tensors(train_dataset, device)
+    val = _active_tensors(val_dataset, device) if val_dataset is not None else None
+    if val is None:
+        val_every = 1
+    optimizer = module.configure_optimizers()
+    generator = torch.Generator(device=device)
+    generator.manual_seed(torch.initial_seed() + 1)  # derived from the run seed
+
+    best, best_epoch, best_state = float('inf'), None, None
+    stop_best, wait = float('inf'), 0
+    step, epoch = 0, 0
+    start = time.perf_counter()
+    while epoch < max_epochs:
+        module.train()
+        module.on_epoch_start(epoch)
+        sums, n_rows = {}, 0
+        for batch in _batches(train, batch_size, generator):
+            module.on_step_start(step)
+            loss, metrics = module.training_step(batch)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            module.on_step_end()
+            step += 1
+            n = len(batch['idx'])
+            for k, v in metrics.items():
+                sums[k] = sums.get(k, 0.0) + v * n
+            n_rows += n
+        epoch += 1
+        logs = {k: (v / n_rows).item() for k, v in sums.items()}
+
+        if epoch % val_every == 0:
+            if val is not None:
+                module.eval()
+                total = sum(module.validation_step(b) * len(b['idx'])
+                            for b in _batches(val, batch_size))
+                logs['val/mc_loss'] = (total / len(val['idx'])).item()
+            current = logs['val/mc_loss' if val is not None else 'train/mc_loss']
+            if current < best:
+                best, best_epoch = current, epoch
+                best_state = copy.deepcopy(module.state_dict())
+            if not math.isfinite(current):
+                print(f"Monitored loss is {current} at epoch {epoch}; stopping.")
+                break
+            if current < stop_best - min_delta:
+                stop_best, wait = current, 0
+            else:
+                wait += 1
+                if wait >= patience:
+                    break
+        if log_fn is not None:
+            log_fn({**logs, 'epoch': epoch})
+
+    if best_state is not None:
+        module.load_state_dict(best_state)
+    module.eval()
+    return best, {
+        'best_epoch': best_epoch,
+        'epochs_trained': epoch,
+        'max_epochs': max_epochs,
+        'stopped_early': epoch < max_epochs,
+        'train_seconds': round(time.perf_counter() - start, 2),
+    }
 
 
 def train_single_estimator(
@@ -168,14 +247,11 @@ def train_single_estimator(
     batch_name: str,
     num_episodes: int,
     use_wandb: bool,
-    checkpoint_dir: Path,
-    sweep_mode: bool = False,
-    log_frequency: int = 10,
+    checkpoint_path: Optional[Path] = None,
 ):
-    """Train one estimator via pl.Trainer.
+    """Train one estimator; save the best weights to checkpoint_path if given.
 
-    Returns (best_mc_loss, trained_module, train_info). Outside sweep mode the
-    module holds the best weights, which are also saved to checkpoint_dir.
+    Returns (best_mc_loss, trained_module, train_info); the module holds the best weights.
     """
     gamma = config.value_estimators.training.gamma
     training_config = config.value_estimators.training
@@ -185,6 +261,7 @@ def train_single_estimator(
 
     ModuleClass = ESTIMATOR_REGISTRY[type(resolved_config)]
     module = ModuleClass.from_config(resolved_config, config.network, obs_dim, gamma)
+    module.to("cuda" if torch.cuda.is_available() else "cpu")
 
     # Resolve batch_size and max_epochs for this episode count
     batch_size_raw = (resolved_config.batch_size if resolved_config.batch_size is not None
@@ -207,82 +284,40 @@ def train_single_estimator(
         reward_centering=reward_centering,
     )
 
-    # Validate every eval_frequency epochs (at least once). Lightning counts
-    # EarlyStopping patience in validation checks, so convert it from epochs.
+    # Validate every eval_frequency epochs (at least once); patience is
+    # converted from epochs to validation checks.
     has_val = validation_dataset is not None
     val_every = max(1, min(training_config.eval_frequency, max_epochs)) if has_val else 1
     patience = math.ceil(training_config.convergence_patience / val_every)
 
-    # Callbacks
-    monitor = 'val/mc_loss' if has_val else 'train/mc_loss'
-    best_cb = BestScore(monitor)
-    callbacks = [
-        best_cb,
-        EarlyStopping(monitor=monitor, mode='min', patience=patience,
-                      min_delta=training_config.convergence_threshold),
-    ]
-    ckpt_cb = None
-    if not sweep_mode:
-        ckpt_cb = ModelCheckpoint(
-            dirpath=str(checkpoint_dir), filename='estimator',
-            monitor=monitor, mode='min', save_top_k=1,
-            save_weights_only=True, enable_version_counter=False,
-        )
-        callbacks.append(ckpt_cb)
-
-    # Logger
-    if use_wandb and config.logging.use_wandb and not sweep_mode:
-        run_name = f"{get_method_abbreviation(method_name)} ({config.environment.name}, #{batch_name}, #ep {num_episodes})"
-        save_dir = str(config.get_estimator_dir(method_config) / "wandb_offline") \
-            if config.logging.wandb_mode == "offline" else None
-        logger = WandbLogger(
+    run = None
+    if use_wandb and config.logging.use_wandb:
+        import wandb
+        run = wandb.init(
             project=config.logging.get_project_name(config.environment.name),
             entity=config.logging.wandb_entity,
-            name=run_name,
+            name=f"{get_method_abbreviation(method_name)} ({config.environment.name}, "
+                 f"#{batch_name}, #ep {num_episodes})",
             group=config.experiment_id,
             mode=config.logging.wandb_mode,
-            save_dir=save_dir,
+            dir=(str(config.get_estimator_dir(method_config) / "wandb_offline")
+                 if config.logging.wandb_mode == "offline" else None),
             tags=[method_name, f"batch_{batch_name}", f"{num_episodes}_episodes",
                   config.environment.name],
+            config={k: v for k, v in module.hparams.items() if k != 'feature_extractor_save_info'},
         )
-    else:
-        logger = False
 
-    trainer = pl.Trainer(
-        max_epochs=max_epochs,
-        callbacks=callbacks,
-        logger=logger,
-        enable_progress_bar=False,
-        log_every_n_steps=max(1, log_frequency),
-        num_sanity_val_steps=0,
-        check_val_every_n_epoch=val_every,
-        enable_checkpointing=not sweep_mode,
-        accelerator="gpu" if torch.cuda.is_available() else "cpu",
-        devices=1,
+    best, train_info = fit(
+        module, train_dataset, validation_dataset, batch_size, max_epochs,
+        val_every, patience, training_config.convergence_threshold,
+        log_fn=run.log if run is not None else None,
     )
+    if run is not None:
+        run.finish()
 
-    train_loader = make_loader(train_dataset, batch_size, shuffle=True, active_only=True)
-    val_loader = (make_loader(validation_dataset, batch_size, active_only=True)
-                  if validation_dataset is not None else None)
-
-    start = time.perf_counter()
-    trainer.fit(module, train_loader, val_loader)
-    train_info = {
-        'best_epoch': best_cb.best_epoch,
-        'epochs_trained': trainer.current_epoch,
-        'max_epochs': max_epochs,
-        'stopped_early': trainer.current_epoch < max_epochs,
-        'train_seconds': round(time.perf_counter() - start, 2),
-    }
-
-    # Load best weights into the in-memory module
-    if ckpt_cb is not None and ckpt_cb.best_model_path:
-        best = torch.load(ckpt_cb.best_model_path, map_location=module.device,
-                          weights_only=False)
-        module.load_state_dict(best['state_dict'], strict=False)
-        module.on_load_checkpoint(best)
-
-    return best_cb.best, module, train_info
+    if checkpoint_path is not None:
+        module.save_checkpoint(checkpoint_path)
+    return best, module, train_info
 
 
 def train_one_estimator(
@@ -294,7 +329,6 @@ def train_one_estimator(
     n_episodes: int,
     use_wandb: bool = True,
     sweep_mode: bool = False,
-    log_frequency: Optional[int] = None,
 ) -> dict:
     """Train one estimator for a single (batch, n_episodes) unit.
 
@@ -304,7 +338,6 @@ def train_one_estimator(
     gamma = config.value_estimators.training.gamma
     truncation_coefficient = config.value_estimators.training.truncation_coefficient
     method_name = method_config.name
-    log_freq = log_frequency if log_frequency is not None else config.logging.log_frequency
 
     if not sweep_mode:
         tuned_path = config.get_estimator_dir(method_config) / "sweeps" / "tuned_hyperparams.json"
@@ -312,7 +345,7 @@ def train_one_estimator(
 
     train_seed = stable_seed(config.value_estimators.training.seed,
                              method_name, batch_name, n_episodes)
-    pl.seed_everything(train_seed, workers=True)
+    seed_everything(train_seed)
 
     # Validation batch
     validation_batch_path = batch_path.parent / f"{batch_path.stem}_validation.npz"
@@ -337,15 +370,11 @@ def train_one_estimator(
 
     best_mc_loss, module, train_info = train_single_estimator(
         method_config, train_batch, validation_dataset, config, method_name, batch_name,
-        n_episodes, use_wandb=use_wandb, checkpoint_dir=episodes_dir,
-        sweep_mode=sweep_mode, log_frequency=log_freq,
+        n_episodes, use_wandb=use_wandb and not sweep_mode,
+        checkpoint_path=None if sweep_mode else checkpoint_path,
     )
 
     if not sweep_mode:
-        # Rename Lightning's .ckpt to the expected .pt
-        lightning_ckpt = episodes_dir / "estimator.ckpt"
-        if lightning_ckpt.exists():
-            lightning_ckpt.rename(checkpoint_path)
         print(f"Saved estimator (best MC loss={best_mc_loss:.6f}) to {checkpoint_path}")
 
         stats = {

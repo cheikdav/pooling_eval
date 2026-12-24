@@ -1,4 +1,4 @@
-"""Lightning-based value estimator base."""
+"""Value estimator base."""
 
 from abc import abstractmethod
 from pathlib import Path
@@ -8,7 +8,6 @@ import copy
 import numpy as np
 import torch
 import torch.nn as nn
-import pytorch_lightning as pl
 
 from src.data_preprocessing import make_loader
 from src.estimators.feature_extractors import (
@@ -44,11 +43,13 @@ class ValueNetwork(nn.Module):
         return self.network(features)
 
 
-class ValueEstimator(pl.LightningModule):
-    """Lightning base class for all value estimators.
+class ValueEstimator(nn.Module):
+    """Base class for all value estimators.
 
-    Subclasses override `compute_targets(batch)` — the algorithm-specific hook.
-    Everything else (training loop, checkpointing, logging) is handled by Lightning.
+    Subclasses override `compute_targets(batch)`, the algorithm-specific hook.
+    The training loop lives in src.train_estimator.fit; it calls
+    prepare_training() once, then on_epoch_start / on_step_start / on_step_end.
+    Constructor arguments go in self.hparams so checkpoints can rebuild the module.
     """
 
     def __init__(
@@ -62,6 +63,7 @@ class ValueEstimator(pl.LightningModule):
         self.obs_dim = obs_dim
         self.discount_factor = discount_factor
         self.device_str = device_str
+        self.hparams: Dict[str, Any] = {}
 
         self.feature_extractor = create_feature_extractor_from_saved_info(
             feature_extractor_save_info, device=device_str
@@ -80,6 +82,11 @@ class ValueEstimator(pl.LightningModule):
         self._train_dataset = None
         self._pre_val_dataset = None
         self.cached_targets: Optional[torch.Tensor] = None
+
+    @property
+    def device(self) -> torch.device:
+        param = next(self.parameters(), None)
+        return param.device if param is not None else torch.device('cpu')
 
     @property
     def reward_offset(self) -> float:
@@ -131,14 +138,14 @@ class ValueEstimator(pl.LightningModule):
     # --- pre-training pass (normalizer init + reward stats) + feature caching ---
     def configure_pretraining(self, train_dataset, val_dataset, batch_size: int,
                               reward_centering: bool):
-        """Attach preprocessing context. Called before trainer.fit()."""
+        """Attach preprocessing context. Called before training."""
         self._pre_train_dataset = train_dataset
         self._pre_val_dataset = val_dataset
         self._pre_batch_size = batch_size
         self._reward_centering = reward_centering
         self._train_dataset = train_dataset
 
-    def on_fit_start(self):
+    def prepare_training(self):
         if self._features_cached:
             return
         # Pre-training pass over ACTIVE states only — the normalizer and reward
@@ -167,22 +174,26 @@ class ValueEstimator(pl.LightningModule):
         # Initial target recompute for offline methods. No-op for online TD.
         self.recompute_targets(self._train_dataset)
 
-    def on_train_epoch_start(self):
+    def on_epoch_start(self, epoch: int):
         if self.recompute_every is None or self.recompute_unit != "epoch":
             return
-        if self.current_epoch == 0:
-            return  # initial recompute already happened in on_fit_start
-        if self.current_epoch % self.recompute_every == 0:
+        if epoch == 0:
+            return  # initial recompute already happened in prepare_training
+        if epoch % self.recompute_every == 0:
             self.recompute_targets(self._train_dataset)
 
-    def on_train_batch_start(self, batch, batch_idx):
+    def on_step_start(self, step: int):
+        """Called before optimizer step `step` (0-indexed, counted over the whole run)."""
         if self.recompute_every is None or self.recompute_unit != "batch":
             return
-        step = self.global_step
         if step == 0:
-            return  # initial recompute already happened in on_fit_start
+            return  # initial recompute already happened in prepare_training
         if step % self.recompute_every == 0:
             self.recompute_targets(self._train_dataset)
+
+    def on_step_end(self):
+        """Called after each optimizer step. Default is a no-op."""
+        pass
 
     def _cache_features(self, dataset):
         loader = make_loader(dataset, self._pre_batch_size)
@@ -201,7 +212,13 @@ class ValueEstimator(pl.LightningModule):
                 i = j
         dataset.set_features(all_feat, all_next)
 
-    # --- checkpoint hooks for non-hyperparam state ---
+    # --- checkpointing ---
+    def save_checkpoint(self, path: Path):
+        """Save an inference-only checkpoint (same layout as the former Lightning ones)."""
+        ckpt = {'state_dict': self.state_dict(), 'hyper_parameters': dict(self.hparams)}
+        self.on_save_checkpoint(ckpt)
+        torch.save(ckpt, path)
+
     # Checkpoints are inference-only: value_net + feature extractor (both in
     # state_dict), hyperparameters, and mean_reward. Training state (optimizer,
     # target nets) is not saved, so training cannot be resumed from them.
@@ -214,14 +231,9 @@ class ValueEstimator(pl.LightningModule):
         if 'feature_extractor_state_dict' in ckpt:  # older checkpoints
             self.feature_extractor.load_state_dict(ckpt['feature_extractor_state_dict'])
 
-    # --- inference-side loader used by evaluate.py (keeps old API shape) ---
     @classmethod
     def load_estimator(cls, path: Path, device: str = "auto"):
-        """Load an estimator from a checkpoint saved by pl.Trainer.
-
-        Named `load_estimator` (not `load_from_checkpoint`) to avoid clashing with
-        Lightning's built-in classmethod of that name.
-        """
+        """Load an estimator from a checkpoint (also reads checkpoints saved by Lightning)."""
         if device == "auto":
             device_obj = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
