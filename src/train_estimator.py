@@ -105,14 +105,10 @@ def seed_everything(seed: int):
     torch.manual_seed(seed)
 
 
-def apply_tuned_hyperparams(method_config: BaseEstimatorConfig, tuned_path: Path):
-    """Return a copy of method_config with values from tuned_hyperparams.json merged in."""
-    if not tuned_path.exists():
-        return method_config
-    with open(tuned_path, 'r') as f:
-        tuned = json.load(f)
+def apply_hyperparams(method_config: BaseEstimatorConfig, params: dict):
+    """Return a copy of method_config with the given hyperparameter values merged in."""
     updated = copy.deepcopy(method_config)
-    for key, value in tuned.items():
+    for key, value in params.items():
         if value is None:
             continue
         if key == 'rbf_n_components' and updated.feature_extractor is not None:
@@ -127,7 +123,17 @@ def apply_tuned_hyperparams(method_config: BaseEstimatorConfig, tuned_path: Path
                 setattr(updated, key, int(value))
             else:
                 setattr(updated, key, value)
+        else:
+            raise ValueError(f"Unknown hyperparameter '{key}' for method {method_config.name}")
     return updated
+
+
+def apply_tuned_hyperparams(method_config: BaseEstimatorConfig, tuned_path: Path):
+    """Return a copy of method_config with values from tuned_hyperparams.json merged in."""
+    if not tuned_path.exists():
+        return method_config
+    with open(tuned_path, 'r') as f:
+        return apply_hyperparams(method_config, json.load(f))
 
 
 def _resolve_method_config(method_config, num_episodes, experiment_config):
@@ -363,7 +369,8 @@ def train_one_estimator(
     train_batch = preprocess_episodes(train_raw, gamma, truncation_coefficient)
 
     episodes_dir = output_dir / str(n_episodes) / f"batch_{batch_name}"
-    episodes_dir.mkdir(parents=True, exist_ok=True)
+    if not sweep_mode:
+        episodes_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = episodes_dir / "estimator.pt"
 
     print(f"\nTraining {method_name}  batch={batch_name}  n_ep={n_episodes}")

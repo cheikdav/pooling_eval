@@ -36,6 +36,7 @@ import re
 from pathlib import Path
 
 from src.config import ExperimentConfig
+from src.sweep import draw_trials
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +285,14 @@ rule generate_reference_gradient:
 # Hyperparameter sweep (per method, optional)
 # ---------------------------------------------------------------------------
 
-rule sweep:
+def sweep_trial_outputs(method: str) -> list[str]:
+    n_trials = len(draw_trials(METHODS[method].tuning))
+    return [str(EST_DIRS[method] / "sweeps" / f"trial_{t}" / f"{n}.json")
+            for t in range(n_trials) for n in EPISODE_SUBSETS]
+
+
+# One job per (trial, n_episodes); all trials are drawn up front by src.sweep.
+rule sweep_trial:
     input:
         tuning=str(DATA_DIR / "batch_tuning.npz"),
         tuning_val=(
@@ -293,36 +301,39 @@ rule sweep:
             else []
         ),
     output:
-        csv="{est_dir}/sweeps/sweep_results.csv",
+        "{est_dir}/sweeps/trial_{trial}/{n_ep}.json",
     wildcard_constraints:
         est_dir=EST_DIR_ALTERNATION,
+        trial=r"\d+",
+        n_ep=r"\d+",
     params:
         method=lambda wc: METHOD_BY_EST_DIR[wc.est_dir],
     resources:
-        mem_mb=100000,
-        runtime="12h",
-    threads: 8
+        mem_mb=32000,
+        runtime="6h",
+    threads: 1
+    retries: 1
     log:
-        "{est_dir}/sweeps/sweep.log",
+        "{est_dir}/sweeps/trial_{trial}/{n_ep}.log",
     shell:
-        "uv run launch_episode_sweeps.py --config {CONFIG_PATH:q} "
-        "--method {params.method} --launch-agents {threads} > {log} 2>&1"
+        "OMP_NUM_THREADS={threads} uv run -m src.sweep --config {CONFIG_PATH:q} "
+        "--method {params.method} --trial {wildcards.trial} "
+        "--n-episodes {wildcards.n_ep} --output {output:q} > {log} 2>&1"
 
 
 rule select_tuned_hyperparams:
     input:
-        csv="{est_dir}/sweeps/sweep_results.csv",
+        lambda wc: sweep_trial_outputs(METHOD_BY_EST_DIR[wc.est_dir]),
     output:
         json="{est_dir}/sweeps/tuned_hyperparams.json",
+        csv="{est_dir}/sweeps/sweep_results.csv",
     wildcard_constraints:
         est_dir=EST_DIR_ALTERNATION,
-    params:
-        method=lambda wc: METHOD_BY_EST_DIR[wc.est_dir],
     log:
         "{est_dir}/sweeps/select_hyperparams.log",
     shell:
-        "uv run -m src.select_hyperparameters --config {CONFIG_PATH:q} "
-        "--method {params.method} --output {output.json} > {log} 2>&1"
+        "uv run -m src.select_hyperparameters --sweep-dir {wildcards.est_dir:q}/sweeps "
+        "--output {output.json:q} > {log} 2>&1"
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +376,7 @@ rule train_estimator:
     log:
         "{est_dir}/{n_ep}/batch_{batch}/train.log",
     shell:
-        "uv run -m src.train_estimator --config {CONFIG_PATH:q} "
+        "OMP_NUM_THREADS={threads} uv run -m src.train_estimator --config {CONFIG_PATH:q} "
         "--method {params.method} --batch-idx {wildcards.batch} "
         "--n-episodes {wildcards.n_ep} > {log} 2>&1"
 

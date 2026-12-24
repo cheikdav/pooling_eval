@@ -152,50 +152,52 @@ uv run -m src.train_estimator ... --no-wandb
 # Or set use_wandb: false in config
 ```
 
-### Hyperparameter Tuning with W&B Sweeps
+### Hyperparameter Sweeps
 
-Methods opt into the sweep path by adding a `tuning:` field to their method
-config YAML. Methods without `tuning:` skip the sweep stage and train with
-their fixed hyperparams. The Snakemake workflow automatically schedules
-`sweep → select_tuned_hyperparams → train_estimator` for opt-in methods.
+Methods opt into the sweep by adding a `tuning:` block to their method config
+YAML; methods without it train with their fixed hyperparams. The block is the
+search space. All trials are drawn up front (deterministically from `seed`),
+and Snakemake runs one independent job per (trial, episode count), so the
+whole sweep runs in parallel. No W&B controller is involved.
 
 ```yaml
-# configs/hopper/monte_carlo.yaml
-name: monte_carlo
-type: monte_carlo
-learning_rate: 0.001  # fallback if tuning is skipped
-batch_size: 128
-tuning: {}            # marker — enables sweep path
+# configs/hopper/monte_carlo.yaml: full grid (every parameter is a list), 24 trials
+tuning:
+  space:
+    learning_rate: [1.0e-4, 2.5e-4, 6.3e-4, 1.6e-3, 4.0e-3, 1.0e-2]
+    batch_size: [64, 128, 256, 512]
+
+# configs/hopper/td.yaml: random search (n_trials set; ranges sampled, lists chosen uniformly)
+tuning:
+  n_trials: 32
+  seed: 0
+  space:
+    learning_rate: {low: 5.0e-5, high: 0.1, log: true}
+    target_update_rate: {low: 1.0e-3, high: 1.0, log: true}
+    batch_size: [64, 128, 256, 512]
 ```
 
-The tuned hyperparameters are written to
-`{estimator_dir}/sweeps/tuned_hyperparams.json` (inside the results tree).
-`train_estimator` reads this JSON before constructing the estimator and
-merges the tuned values into the in-memory method config. **The source YAML
-is never mutated** — this is the key change from the pre-Snakemake workflow.
+Any method config field can be swept (plus `rbf_n_components` / `rbf_gamma`
+for the RBF feature extractor). The `tuning` block is part of the estimator
+directory hash, so changing the search space starts a fresh estimator dir.
 
-Invocations (each sweep trial calls `train_one_estimator` once per episode
-count in the experiment config):
+**Sweep mechanics** (`sweep_trial → select_tuned_hyperparams → train_estimator`):
+- `src.sweep` trains one trial on `batch_tuning.npz` (validated on
+  `batch_tuning_validation.npz`) for one episode count and writes
+  `{estimator_dir}/sweeps/trial_{t}/{n_ep}.json` with the best validation loss
+- `src.select_hyperparameters` ranks trials by mean normalized loss across
+  episode counts (loss / best loss at that count; 1.0 = best everywhere) and
+  writes `{estimator_dir}/sweeps/tuned_hyperparams.json` plus a ranked
+  `sweep_results.csv`
+- `train_estimator` merges `tuned_hyperparams.json` into the method config at
+  load time; the source YAML is never mutated
+
+Standalone:
 ```bash
-# Standalone sweep (Snakemake would call this automatically as a rule)
-uv run launch_episode_sweeps.py --config configs/hopper/config.yaml --method monte_carlo --launch-agents 4
-
-# Standalone selection: writes tuned_hyperparams.json to the results tree
-uv run -m src.select_hyperparameters --config configs/hopper/config.yaml --method monte_carlo
+uv run -m src.sweep --config configs/hopper/config.yaml --method td \
+    --trial 0 --n-episodes 10 --output /tmp/sweep/trial_0/10.json
+uv run -m src.select_hyperparameters --sweep-dir /tmp/sweep --output /tmp/sweep/tuned.json
 ```
-
-**Sweep mechanics:**
-- One W&B sweep per method, N parallel agents (configured via `--launch-agents`)
-- Each trial trains on ALL `episode_subsets` and reports
-  `final/mean_val_mc_loss` as the sweep objective
-- Results CSV: `{estimator_dir}/sweeps/sweep_results.csv`
-- Selection picks best trial by mean-normalized-loss across episode counts
-- Selected hyperparams land in `{estimator_dir}/sweeps/tuned_hyperparams.json`
-- Sweep configs in `configs/sweeps/sweep_*.yaml` define the search space
-- **Monte Carlo / TD**: tunes learning_rate, batch_size
-- **Least Squares (MC/TD)**: tunes ridge_lambda
-- Uses `batch_tuning.npz` for training, `batch_tuning_validation.npz` for validation
-- Set `wandb-mode: offline` in sweep config to avoid rate limits
 
 ## Architecture
 
@@ -209,7 +211,7 @@ The codebase is organized into two main parts:
 - `train_policy.py`: Policy training with SB3
 - `generate_data.py`: Episode data generation
 - `train_estimator.py`: Value estimator training (one estimator per invocation)
-- `tune_hyperparameters.py`: W&B hyperparameter sweeps
+- `sweep.py` / `select_hyperparameters.py`: hyperparameter sweep trials and selection
 - `evaluate.py`: Model evaluation and prediction generation
 - `estimators/`: Value estimator implementations (Monte Carlo, TD, etc.)
 
@@ -275,7 +277,7 @@ Data generation creates multiple types of batches for different purposes:
 
 2. **Tuning batch** (`batch_tuning.npz`):
    - Number of episodes controlled by `data_generation.tuning_episodes`
-   - Used exclusively for hyperparameter search via W&B sweeps
+   - Used exclusively for the hyperparameter sweep
    - Created only if `tuning_episodes > 0`
    - Has corresponding validation set `batch_tuning_validation.npz` if `validation_episodes_per_batch > 0`
 
