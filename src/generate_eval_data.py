@@ -119,9 +119,12 @@ def _process_state(args):
             record = keep_horizon if (first_action is not None and start < n_keep) else 0
             results = run_batch(envs[:b], policy, gamma, seeds=episode_seeds(seed, b, state_idx, kind, c),
                                 start_state=(qpos, qvel), first_action=first_action,
-                                max_steps=max_steps, record_steps=record)
+                                max_steps=max_steps, record_steps=record,
+                                record_fields=('observations', 'rewards'))
             returns += [r['return'] for r in results]
-            kept += [r for k, r in enumerate(results) if start + k < n_keep and record]
+            kept += [{'observations': r['observations'].astype(np.float32),
+                      'rewards': r['rewards'].astype(np.float32)}
+                     for k, r in enumerate(results) if start + k < n_keep and record]
         return np.array(returns), kept
 
     v_returns, _ = rollouts(kind=0)
@@ -129,8 +132,8 @@ def _process_state(args):
     kept = None
     if kept_rollouts:
         kept = {
-            'observations': np.concatenate([r['observations'] for r in kept_rollouts]).astype(np.float32),
-            'rewards': np.concatenate([r['rewards'] for r in kept_rollouts]).astype(np.float32),
+            'observations': np.concatenate([r['observations'] for r in kept_rollouts]),
+            'rewards': np.concatenate([r['rewards'] for r in kept_rollouts]),
             'lengths': np.array([len(r['rewards']) for r in kept_rollouts], dtype=np.int32),
             'returns': q_returns[:len(kept_rollouts)].copy(),
         }
