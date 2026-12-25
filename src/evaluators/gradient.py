@@ -6,7 +6,8 @@ For one (V_est, λ):
   transition checkpoint, compute the PPO surrogate gradient using GAE-λ on V_est.
 - Compute g_ref_est = surrogate gradient on all N trajectories with the same V_est + λ.
 - Compute cos(g_chunk_t, g_ref_est) for each (chunk, checkpoint) — sampling variance.
-- Compute cos(g_ref_est, g_true_ref) once — estimator bias (vs unbiased reference).
+- Compute cos(g_ref_est, g_true_ref) once — estimator bias (vs unbiased reference),
+  stored with `ref_ceiling`, the best cosine reachable given the reference's own noise.
 """
 
 import argparse
@@ -103,7 +104,10 @@ def main():
 
     values_list = predict_episodes(estimator, [traj['observations'] for traj in traj_list])
     traj_chunks, value_chunks = chunked(traj_list, K), chunked(values_list, K)
-    g_true_ref = np.load(ref_path, allow_pickle=False)['grad']
+    ref = np.load(ref_path, allow_pickle=False)
+    g_true_ref = ref['grad']
+    # Best cos(·, g_true_ref) any estimator could reach, from the reference's split-half noise.
+    ref_ceiling = float(ref['ceiling']) if 'ceiling' in ref.files else np.nan
 
     for lam in args.lams:
         rows = []
@@ -144,6 +148,7 @@ def main():
             'n_transitions_actual': int(len(adv_full)),
             'cos_sim': cosine_sim(g_ref_est, g_true_ref),
             'grad_norm': float(np.linalg.norm(g_ref_est)),
+            'ref_ceiling': ref_ceiling,
         })
 
         df = pd.DataFrame(rows)

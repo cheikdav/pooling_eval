@@ -58,6 +58,38 @@ def compute_surrogate_gradient(model, obs_flat: np.ndarray, act_flat: np.ndarray
     return flat.cpu().numpy()
 
 
+def split_half_cosines(model, obs_list: List[np.ndarray], act_list: List[np.ndarray],
+                       adv_list: List[np.ndarray], n_splits: int, seed: int) -> np.ndarray:
+    """Cosines between surrogate gradients from random disjoint halves of the trajectories.
+
+    Both halves estimate the same gradient, so their disagreement is pure
+    sampling noise: a cosine near 1 means the full-data gradient is precise.
+    """
+    rng = np.random.default_rng(seed)
+    cosines = []
+    for _ in range(n_splits):
+        perm = rng.permutation(len(obs_list))
+        halves = perm[:len(perm) // 2], perm[len(perm) // 2:]
+        grads = [compute_surrogate_gradient(model,
+                                            np.concatenate([obs_list[i] for i in half]),
+                                            np.concatenate([act_list[i] for i in half]),
+                                            np.concatenate([adv_list[i] for i in half]))
+                 for half in halves]
+        cosines.append(cosine_sim(*grads))
+    return np.array(cosines)
+
+
+def full_data_ceiling(split_half_cos: float) -> float:
+    """Expected cos(full-data gradient, true gradient) given the split-half cosine c.
+
+    With independent, nearly orthogonal noise, each half has twice the full set's
+    noise variance, giving sqrt(2c / (1 + c)) (Spearman-Brown). It is the best
+    cosine any estimator can reach against the full-data reference.
+    """
+    c = max(float(split_half_cos), 0.0)
+    return float(np.sqrt(2 * c / (1 + c)))
+
+
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     """Cosine similarity of two flat vectors."""
     na, nb = np.linalg.norm(a), np.linalg.norm(b)
