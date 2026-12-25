@@ -610,7 +610,30 @@ class ExperimentConfig:
             logs_root=config_dict.get('logs_root', config_dict.get('data_root', '.'))
         )
         config._validate_seeds()
+        config._validate_episode_subsets()
         return config
+
+    def _validate_episode_subsets(self):
+        """Each episode subset must fit in the batch it is drawn from.
+
+        Training keeps the first n episodes of a batch, so a subset larger than the
+        batch would silently train on fewer episodes than its label says.
+        """
+        subsets = self.value_estimators.training.episode_subsets
+        if not subsets:
+            return
+        largest = max(subsets)
+        dg = self.data_generation
+        if largest > dg.episodes_per_batch:
+            raise ValueError(
+                f"episode_subsets go up to {largest} but data_generation.episodes_per_batch "
+                f"is {dg.episodes_per_batch}; set episodes_per_batch >= {largest}.")
+        if (any(mc.tuning is not None for mc in self.value_estimators.method_configs)
+                and largest > dg.tuning_episodes):
+            raise ValueError(
+                f"episode_subsets go up to {largest} but data_generation.tuning_episodes "
+                f"is {dg.tuning_episodes}; sweeps train every subset on the tuning batch, "
+                f"so set tuning_episodes >= {largest}.")
 
     def _validate_seeds(self):
         """Ensure all seeds are explicitly provided (no implicit defaults)."""
