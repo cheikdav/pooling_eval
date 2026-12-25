@@ -28,7 +28,7 @@ from src.config import ExperimentConfig
 from src.env_utils import ALGORITHM_MAP, create_vec_env
 from src.generate_data import collect_episodes_parallel, episodes_to_batch
 from src.data_preprocessing import discounted_cumsum
-from src.policy_gradient import compute_surrogate_gradient
+from src.policy_gradient import compute_surrogate_gradient, full_data_ceiling, split_half_cosines
 
 
 def get_full_state(env) -> Tuple[np.ndarray, np.ndarray]:
@@ -364,13 +364,28 @@ def generate_reference_gradient(config: ExperimentConfig, policy_path: Path,
 
     grad = compute_surrogate_gradient(model, obs_flat, act_flat, A)
 
+    # Reference noise: gradients from random halves of the trajectories.
+    n_splits = config.evaluation.gradient_reference.n_splits
+    split_cos = np.array([])
+    ceiling = np.nan
+    if n_splits > 0 and len(obs_list) >= 2:
+        adv_list = np.split(A, np.cumsum([len(o) for o in obs_list])[:-1])
+        split_cos = split_half_cosines(model, [o.astype(np.float32) for o in obs_list],
+                                       [a.astype(np.float32) for a in act_list], adv_list,
+                                       n_splits, seed=config.evaluation.seed)
+        ceiling = full_data_ceiling(split_cos.mean())
+        print(f"Split-half cosine: {split_cos.mean():.3f} (range {split_cos.min():.3f}-"
+              f"{split_cos.max():.3f} over {n_splits} splits); ceiling cos(ref, true) ~ {ceiling:.3f}")
+
     np.savez_compressed(output_path,
                         grad=grad,
                         baseline=baseline_type,
                         baseline_value=np.float64(b),
                         n_trajectories=np.int64(len(obs_list)),
                         n_transitions=np.int64(len(obs_flat)),
-                        param_count=np.int64(len(grad)))
+                        param_count=np.int64(len(grad)),
+                        split_half_cos=split_cos,
+                        ceiling=np.float64(ceiling))
     print(f"Saved reference gradient ({len(grad)} params, baseline_value={b:.3f}) to {output_path}")
 
 

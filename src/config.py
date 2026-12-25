@@ -350,6 +350,9 @@ class ResetStatesEvalConfig:
 class GradientReferenceConfig:
     """Reference gradient computed at eval-data level for the gradient mode."""
     baseline: str = "batch_mean"   # "batch_mean" | "zero"
+    # Random half/half splits of the trajectories used to measure the reference's
+    # own sampling noise (split-half cosine); 0 disables.
+    n_splits: int = 5
 
 
 @dataclass
